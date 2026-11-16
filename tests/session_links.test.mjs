@@ -72,24 +72,46 @@ test('a row that is not a stored session is hidden once the labels read answers'
   // Before the read answers, the synthetic key is already hidden: `local-` is
   // never a stored session. The rest wait for the answer.
   assert.deepEqual(
-    [...L.sessionLinkRows(rows, {}, false)].map(link => link.session_id),
+    [...L.sessionLinkRows(rows, [], false)].map(link => link.session_id),
     ['20261113_021501_30b427', 'gone_from_store'],
     'the local key never renders, even before the read'
   )
 
-  // After it answers, only ids the store knows survive, one row per id.
+  // After it answers, only ids the route POSITIVELY called missing disappear, one
+  // row per id.
   assert.deepEqual(
-    [...L.sessionLinkRows(rows, { '20261113_021501_30b427': '' }, true)].map(link => link.session_id),
+    [...L.sessionLinkRows(rows, ['gone_from_store', 'local-3f9c2a'], true)].map(link => link.session_id),
     ['20261113_021501_30b427'],
-    'an id absent from the labels map is not a session this menu may offer'
+    'an id the route confirmed is not stored is not a session this menu may offer'
   )
+})
+
+test('an id whose title read failed keeps its row, and its age, instead of vanishing', () => {
+  const rows = [{ session_id: '20261113_021501_30b427', issue: 12, created_at: AGE }]
+  const missing = [] // the single read raised: the route cannot call it missing
+
+  assert.deepEqual(
+    [...L.sessionLinkRows(rows, missing, true)].map(link => link.session_id),
+    ['20261113_021501_30b427'],
+    'a failed read is unresolved, not evidence of absence'
+  )
+  assert.equal(L.sessionLinkLabel(rows[0], {}, NOW), 'Session from 2 days ago', 'so the fallback still names it')
+})
+
+test('an id past the 60-id cap keeps its row too', () => {
+  const rows = [{ session_id: 'beyond_the_cap', issue: 12, created_at: AGE }]
+
+  // The route never looked this one up, so it is in neither `labels` nor `missing`.
+  assert.deepEqual([...L.sessionLinkRows(rows, ['some_other_id'], true)].map(link => link.session_id), ['beyond_the_cap'])
+  assert.equal(L.sessionLinkLabel(rows[0], {}, NOW), 'Session from 2 days ago')
 })
 
 test('the menu asks the labels route and says "No linked sessions yet" when none remain', () => {
   const menu = source.slice(source.indexOf('function GhLinkSessionMenu('), source.indexOf('function GhComment('))
 
   assert.match(menu, /boardRest\(`\/sessions\/labels\?ids=\$\{encodeURIComponent\(labelIds\.join\(','\)\)\}`\)/)
-  assert.match(menu, /const rows = sessionLinkRows\(candidates, labels, labelsKnown\)/)
+  assert.match(menu, /labelsQuery\.data\.missing/)
+  assert.match(menu, /const rows = sessionLinkRows\(candidates, missing, labelsKnown\)/)
   assert.match(menu, /children: sessionLinkLabel\(link, labels, Date\.now\(\)\)/, 'the label is the rule, not the id')
   assert.match(menu, /children: 'No linked sessions yet'/, 'an empty group says so plainly')
   // The old fallback is what printed the raw id.

@@ -2466,6 +2466,13 @@ const S = {
     alignItems: 'center',
     gap: 5,
     flex: 'none',
+    // The lane body scrolls, so a hint left in flow is out of view once the lane
+    // is scrolled down. It sticks to the top of the body while the drag is over
+    // the column; the opaque fill keeps the cards behind it from showing through.
+    position: 'sticky',
+    top: 0,
+    zIndex: 1,
+    background: 'var(--ui-bg-elevated)',
     // The column owns the drag; the hint is paint. It must never become a target
     // of its own, which is what made its strip a dead zone.
     pointerEvents: 'none',
@@ -5914,17 +5921,19 @@ function sessionLinkLabel(link, labels, now) {
 }
 
 // The rows worth drawing: one per id, no synthetic key, and once the labels read
-// answered, only ids that read knows as stored sessions. Before it answers, a
-// `local-` key is still hidden: that shape is never a stored session.
-function sessionLinkRows(links, labels, labelsKnown) {
+// answered, only the ids the route POSITIVELY confirmed are not stored sessions
+// are hidden. An id whose title could not be read, or that is past the read's cap,
+// is not a missing session: it stays and falls back to "Session from <age>".
+function sessionLinkRows(links, missing, labelsKnown) {
   const out = []
   const seen = new Set()
+  const absent = new Set(Array.isArray(missing) ? missing.map(String) : [])
 
   for (const link of Array.isArray(links) ? links : []) {
     const id = sessionLinkId(link)
 
     if (!id || seen.has(id) || SESSION_LINK_SYNTHETIC_RE.test(id)) continue
-    if (labelsKnown && !(labels && Object.prototype.hasOwnProperty.call(labels, id))) continue
+    if (labelsKnown && absent.has(id)) continue
     seen.add(id)
     out.push(link)
   }
@@ -6070,8 +6079,9 @@ function GhLinkSessionMenu({ detail, folder, kind, number, owner, projectId, rep
   const statuses = useValue($statuses)
   const matched = useMemo(() => ghLinkedSessions(links, kind, number), [links, kind, number])
   // The ids the menu may name. `local-...` keys are never stored sessions, so
-  // they are hidden before the read; the read then hides every id it cannot find.
-  const candidates = useMemo(() => sessionLinkRows(matched, {}, false), [matched])
+  // they are hidden before the read; the read then hides only the ids it
+  // positively confirmed are not stored sessions.
+  const candidates = useMemo(() => sessionLinkRows(matched, [], false), [matched])
   const labelIds = useMemo(() => candidates.map(link => sessionLinkId(link)).slice(0, 60), [candidates])
   const labelsQuery = useQuery({
     enabled: labelIds.length > 0,
@@ -6083,7 +6093,13 @@ function GhLinkSessionMenu({ detail, folder, kind, number, owner, projectId, rep
   const labels =
     labelsQuery.data && labelsQuery.data.ok === true && labelsQuery.data.labels ? labelsQuery.data.labels : {}
   const labelsKnown = Boolean(labelsQuery.isFetched && labelsQuery.data && labelsQuery.data.ok === true)
-  const rows = sessionLinkRows(candidates, labels, labelsKnown)
+  // Only the ids the route CONFIRMED are not stored sessions may disappear from
+  // the menu. An id whose read failed, or that fell past the 60-id cap, is still
+  // a session this menu can offer; it keeps the age fallback.
+  const missing = labelsQuery.data && labelsQuery.data.ok === true && Array.isArray(labelsQuery.data.missing)
+    ? labelsQuery.data.missing
+    : []
+  const rows = sessionLinkRows(candidates, missing, labelsKnown)
   const text = useMemo(
     () => ghCommentDraftText({ author: detail && detail.author, body: detail && detail.body, number, owner, repo }),
     [detail, number, owner, repo]
@@ -6886,12 +6902,12 @@ function ghInlineCardView(input) {
     if (state.commentBody) {
       return {
         title: state.commentBody,
-        meta: meta([label, state.commentAuthor ? `comment by ${state.commentAuthor}` : 'comment', state.commentWhen]),
+        meta: meta([label, state.commentAuthor ? `comment by ${state.commentAuthor}` : 'comment', state.commentWhen || state.rowWhen]),
         tone: 'plain'
       }
     }
     if (state.commentRow) {
-      return { title: 'Empty comment', meta: meta([label, 'comment', state.commentWhen]), tone: 'muted' }
+      return { title: 'Empty comment', meta: meta([label, 'comment', state.commentWhen || state.rowWhen]), tone: 'muted' }
     }
     // The thread read has not settled. It is enabled whenever a row exists, so
     // this is genuinely "reading", never a read that will never run.
@@ -7035,7 +7051,11 @@ function useInlineCardProject(sessionId) {
     : null
   const boardFailed = Boolean(boardQuery.isFetched && (!boardQuery.data || boardQuery.data.ok === false))
   const treeFailed = Boolean(tree.isFetched && (!tree.data || tree.data.ok === false))
-  const state = choice.projectId
+  // A project ID is not a project: the folder comes from the tree, so a link row
+  // that names one while the tree is still reading is LOADING, not "no folder".
+  // Only a project actually found earns 'ready'; a tree that failed keeps its own
+  // sentence, and a found project that has no path falls back to "no folder".
+  const state = project
     ? 'ready'
     : boardQuery.isLoading || tree.isLoading
       ? 'loading'
@@ -12085,6 +12105,19 @@ function mergeSessionCards(live, archived) {
 
   return [...(Array.isArray(live) ? live : []), ...extra]
 }
+
+// How many archived cards the board actually DREW: `mergeSessionCards` drops an
+// archived row whose id a live row already shows, so a footer that counted the
+// read's rows would count cards nobody can see.
+function archivedShownCount(live, archived) {
+  const seen = new Set()
+
+  for (const card of Array.isArray(live) ? live : []) if (card && card.id) seen.add(String(card.id))
+
+  return (Array.isArray(archived) ? archived : []).filter(
+    card => card && card.id && !seen.has(String(card.id))
+  ).length
+}
 // pcc-archived:end
 
 function useArchivedSessions() {
@@ -12219,12 +12252,16 @@ function useSessionCards(lanes) {
     statuses
   ])
   const allCards = useMemo(() => (archivedCards.length ? mergeSessionCards(cards, archivedCards) : cards), [cards, archivedCards])
+  // What the footer may count: archived cards that survived the merge. A row a
+  // live card already covers is not an archived card on this board.
+  const archivedShown = useMemo(() => archivedShownCount(cards, archivedCards), [cards, archivedCards])
 
   // The live list's own size, kept apart from the merged one: the count label's
   // "newest N" is a statement about the gateway's cap, and an archived row is a
   // row the gateway did not list.
   return {
     archived,
+    archivedShown,
     boardState,
     cards: allCards,
     live,
@@ -12328,7 +12365,7 @@ function SessionsKanbanPage() {
   const laneState = useLaneTable()
   const ordered = useMemo(() => laneTableOrDefaults(laneState.rows), [laneState.rows])
   const collapsedLanes = useValue($collapsed)
-  const { archived, boardState, cards, live, liveCount, projects, sessionsQuery, showArchived } = useSessionCards(ordered)
+  const { archived, archivedShown, boardState, cards, live, liveCount, projects, sessionsQuery, showArchived } = useSessionCards(ordered)
 
   // A lane deleted while this tab was open leaves cards pointing at it; the
   // filter list is placed on the live table, so those cards surface in the first
@@ -12546,7 +12583,7 @@ function SessionsKanbanPage() {
           })
         : null,
       body,
-      jsx(ArchivedFooter, { archived, on: showArchived, onToggle: setArchivedFilter })
+      jsx(ArchivedFooter, { archived, on: showArchived, onToggle: setArchivedFilter, shown: archivedShown })
     ]
   })
 }

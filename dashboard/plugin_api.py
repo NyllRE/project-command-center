@@ -4355,6 +4355,10 @@ _GOAL_DEFAULT_MAX_TURNS = 20
 # A stored session id is `20261113_212605_66fa65`: letters, digits, `_`, `-`, `.` and `:`. Anything
 # else (a path, a URL, whitespace) is not an id this route will look up.
 _SESSION_ID_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+# The shape the gateway mints for a stored session. An id that does not match it
+# cannot be a session in ANY profile's store, which is the only absence this route
+# can call definitive while it reads one home.
+_STORED_SESSION_ID_SHAPE = re.compile(r"^\d{8}_\d{6}_[A-Za-z0-9]+$")
 
 
 def _session_id_list(raw: Optional[str], cap: int) -> list[str]:
@@ -4530,11 +4534,13 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
                     ) -> dict[str, Any]:
     """The stored title of each named session, in one read.
 
-    ``{"ok": true, "labels": {session_id: title}}``. A title is ``""`` when the
-    stored session has none, and an id that is not a stored session is ABSENT from
-    the map (the caller uses that to hide a row it cannot open). Ids that are not
-    plain session-id shaped are dropped, not looked up, and the list is capped at
-    60.
+    ``{"ok": true, "labels": {session_id: title}, "missing": [session_id]}``. A
+    title is ``""`` when the stored session has none. ``missing`` lists the ids the
+    route can positively confirm are not stored sessions (they do not have the
+    gateway's id shape, so no profile's store can hold them); the caller hides only
+    those. A gateway-shaped id whose read raised, that is absent from this ONE home
+    (it may live in another profile's store), or that is past the 60-id cap is in
+    neither map and keeps the caller's fallback.
 
     ``ok: false, code: "sessions_unavailable"`` is an unreadable state database, or
     every id failing: never a 500 and never an empty success, because "no labels"
@@ -4546,7 +4552,7 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
     """
     wanted = _session_id_list(ids, MAX_LABEL_SESSIONS)
     if not wanted:
-        return {"ok": True, "labels": {}}
+        return {"ok": True, "labels": {}, "missing": []}
     key: tuple[Any, ...] = ("sessions", "labels", tuple(sorted(wanted)))
     cached = _cache_hit(key)
     if cached is not None:
@@ -4559,6 +4565,7 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
                 "error": "Session titles are unavailable because this Hermes build has no readable "
                          "state database."}
     found: dict[str, str] = {}
+    missing: list[str] = []
     failures = 0
     try:
         for session_id in wanted:
@@ -4572,6 +4579,13 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
                 continue
             if isinstance(row, dict):
                 found[session_id] = str(row.get("title") or "")
+            elif not _STORED_SESSION_ID_SHAPE.match(session_id):
+                # Positively not a stored session anywhere: no gateway store mints
+                # this shape. Only this is safe for a caller to HIDE.
+                missing.append(session_id)
+            # A gateway-shaped id absent from THIS home may live in another
+            # profile's store, so this read cannot call it missing: the caller
+            # keeps its fallback rather than losing a real session.
     finally:
         try:
             db.close()
@@ -4581,7 +4595,7 @@ def sessions_labels(ids: str = Query("", description="Comma separated session id
         log.warning("labels: every title read failed (%d sessions)", failures)
         return {"ok": False, "code": "sessions_unavailable",
                 "error": "Session titles are unavailable because no stored session could be read."}
-    payload = {"ok": True, "labels": found}
+    payload = {"ok": True, "labels": found, "missing": missing}
     _cache_put(key, payload, ttl=LABELS_TTL)
     return payload
 

@@ -58,6 +58,7 @@ vm.runInThisContext(`${archivedBlock}\n${projectForPathSource}
   archivedToggleView,
   archivedFooterModel,
   archivedPlacement,
+  archivedShownCount,
   mergeSessionCards
 }`, { filename: PLUGIN })
 
@@ -133,8 +134,11 @@ test('the hint mounts inside the card area, so showing it cannot fire dragleave'
   assert.ok(bodyAt >= 0, 'the body must exist')
   assert.ok(hintAt > bodyAt, 'the hint renders inside the body, not between header and body')
   // ...and it adds no margin that pushes the body's box: the body is `flex: 1 1 0`
-  // and its position does not move, which is what ended the flicker loop.
-  assert.match(source, /  kdropHint: \{[\s\S]{0,300}?margin: '0 0 2px'/, 'the hint sits in the body flow')
+  // and its position does not move, which is what ended the flicker loop. It is
+  // sticky now, because the body scrolls and the hint must stay in view.
+  assert.match(source, /  kdropHint: \{[\s\S]{0,700}?position: 'sticky',\n    top: 0,\n    zIndex: 1,/, 'the hint sticks to the top of the scrolling body')
+  assert.match(source, /  kdropHint: \{[\s\S]{0,700}?pointerEvents: 'none'/, 'and is still paint, not a target')
+  assert.match(source, /  kdropHint: \{[\s\S]{0,700}?margin: '0 0 2px'/, 'the hint still sits in the body flow')
   assert.match(source, /@keyframes pcc-hint-in \{/, 'the hint needs its own animation')
   assert.match(source, /\.pcc-kdrop-hint \{ animation: pcc-hint-in/, 'the animation must be applied')
   assert.match(column, /className: 'pcc-kdrop-hint'/, 'the hint element must carry the class')
@@ -268,6 +272,63 @@ test('live and archived cards merge to one card per id, live first', () => {
 
   assert.deepEqual(merged.map(card => card.id), ['s1', 's2'])
   assert.equal(merged[0].title, 'live', 'the gateway row wins for an id both reads returned')
+})
+
+test('the Status footer counts archived rows the merge KEPT, not the read', () => {
+  // A live id is also in the archived read, but it is drawn once: the footer may
+  // say 1, because 1 is what this board drew.
+  const shown = A.archivedShownCount(
+    [{ id: 's1' }, { id: 's2' }],
+    [{ id: 's1' }, { id: 's9' }]
+  )
+
+  assert.equal(shown, 1, 'a live id is not drawn a second time as an archived card')
+  // And the Status view hands that number to the footer it mounts.
+  assert.match(source, /jsx\(ArchivedFooter, \{ archived, on: showArchived, onToggle: setArchivedFilter, shown: archivedShown \}\)/)
+})
+
+test('Projects hands the footer the rows it actually placed, and the ones it could not', () => {
+  // Execute the call site's own expressions rather than matching their text: the
+  // `archivedShown` memo that counts columns, and the `archivedPlacement` call
+  // whose `unplaced` the footer prints.
+  const start = source.indexOf('const archivedShown = useMemo(() => {\n    let shown = 0')
+  const end = source.indexOf('}, [visible, archivedByProject])', start)
+
+  assert.ok(start >= 0 && end > start, 'the Projects archivedShown memo moved')
+
+  const memo = source.slice(start, end + '}, [visible, archivedByProject])'.length)
+  const ctx = vm.createContext({
+    visible: [{ id: 'p1' }, { id: 'p2' }],
+    archivedByProject: new Map([
+      ['p1', [{ id: 'a1' }, { id: 'a2' }]],
+      ['p3', [{ id: 'a3' }]]
+    ]),
+    useMemo: fn => fn()
+  })
+
+  vm.runInContext(`${memo}\n;globalThis.__shown = archivedShown`, ctx)
+  assert.equal(ctx.__shown, 2, 'a project search hid draws no archived row, so it is not counted as shown')
+
+  const placementCall = source.match(/archivedPlacement\(showArchived \? archivedState\.rows : \[\], linkBySession, archivedFolders, liveSessionIds\)/)
+
+  assert.ok(placementCall, 'the Projects placement expression moved')
+
+  const placed = vm.runInNewContext(`(${placementCall[0]})`, {
+    archivedPlacement: A.archivedPlacement,
+    showArchived: true,
+    archivedState: {
+      rows: [
+        { id: 'a1', cwd: '/repo/one' },
+        { id: 'a2', cwd: '/nowhere' },
+        { id: 'live1', cwd: '/repo/one' }
+      ]
+    },
+    linkBySession: new Map(),
+    archivedFolders: [{ id: 'p1', path: '/repo/one' }],
+    liveSessionIds: new Set(['live1'])
+  })
+
+  assert.equal(placed.unplaced, 1, 'the footer is told the one row it could not place')
 })
 
 test('the archived rows ride the real card builder, with the folders to place them', () => {

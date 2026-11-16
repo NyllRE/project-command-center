@@ -520,6 +520,30 @@ test('D18b: archived rows never make the LIVE list look capped', () => {
   assert.equal(M.sessionCountLabel(4, 2, 400), '2 of 4 sessions', 'a filter still says how much it shows')
 })
 
+test('D18c: the Status view passes the LIVE row count into that label', () => {
+  // Execute the call site's own expression. 205 merged cards with only 3 live
+  // rows is not a capped listing: a wrong third argument (total) would say
+  // "newest 205" here.
+  const call = source.match(/const countLabel = sessionCountLabel\([^\n]+\)/)
+
+  assert.ok(call, 'the Status count label call moved')
+
+  const label = vm.runInNewContext(call[0].replace('const countLabel = ', ''), {
+    sessionCountLabel: M.sessionCountLabel,
+    total: 205,
+    shown: 205,
+    liveCount: 3
+  })
+
+  assert.equal(label, '205 sessions', 'the cap basis is the live read, not the merged board')
+
+  // And the value it passes is the live card list, not the merged one.
+  const live = source.match(/liveCount: cards\.length/)
+
+  assert.ok(live, 'liveCount must still come from the live cards')
+  assert.equal(vm.runInNewContext(`({ ${live[0]} }).liveCount`, { cards: [{ id: 's1' }, { id: 's2' }] }), 2)
+})
+
 // D19 - these are ABSENCES: deleted helpers and a duplicated style key that has no
 // behaviour to observe, because the defect is code that should not exist.
 test('D19: the dead helpers and the duplicate style keys are gone', () => {

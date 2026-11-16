@@ -92,7 +92,8 @@ def main() -> int:
         except ValueError:
             return response.status_code, {"code": "not_json", "error": response.text[:200]}
 
-    def serve(rows: list[dict[str, Any]], total: Optional[int] = None, *, raises: bool = False):
+    def serve(rows: list[dict[str, Any]], total: Optional[int] = None, *, raises: bool = False,
+              fail_ids: Optional[set[str]] = None):
         """Swap the state.db handle for a fabricated store, and record what it was asked."""
         asked: dict[str, Any] = {}
 
@@ -111,7 +112,7 @@ def main() -> int:
 
             def get_session_list_row(self, session_id: str) -> Optional[dict[str, Any]]:
                 asked.setdefault("label_ids", []).append(session_id)
-                if raises:
+                if raises or (fail_ids and session_id in fail_ids):
                     raise RuntimeError("state.db is locked for this test")
                 return next((row for row in rows if row.get("id") == session_id), None)
 
@@ -221,8 +222,13 @@ def main() -> int:
             row(1, title="Name a title-less board row"),
             row(2, title=None),
         ])
-        status, payload = labels(f"{row(1)['id']},{row(2)['id']},local-3f9c2a,not-a-real-id,../bad path")
-        print(f"  status: {status} labels: {payload.get('labels')}")
+        # A gateway-shaped id that this home does not hold could live in another
+        # profile's store: the route must not call it missing.
+        elsewhere = "20260101_000000_abcdef"
+        status, payload = labels(
+            f"{row(1)['id']},{row(2)['id']},local-3f9c2a,not-a-real-id,{elsewhere},../bad path"
+        )
+        print(f"  status: {status} labels: {payload.get('labels')} missing: {payload.get('missing')}")
         check("200 and ok: true", status == 200 and payload.get("ok") is True, str(payload)[:160])
         check("a stored title comes back",
               (payload.get("labels") or {}).get(row(1)["id"]) == "Name a title-less board row",
@@ -234,9 +240,30 @@ def main() -> int:
               "local-3f9c2a" not in (payload.get("labels") or {})
               and "not-a-real-id" not in (payload.get("labels") or {}),
               str(payload.get("labels")))
+        check("the ids that cannot be a stored session are returned as missing",
+              sorted(payload.get("missing") or []) == sorted(["local-3f9c2a", "not-a-real-id"]),
+              str(payload.get("missing")))
+        check("a gateway-shaped id absent from this home is NOT called missing",
+              elsewhere not in (payload.get("missing") or []),
+              str(payload.get("missing")))
+        check("a stored session is never called missing",
+              row(1)["id"] not in (payload.get("missing") or [])
+              and row(2)["id"] not in (payload.get("missing") or []),
+              str(payload.get("missing")))
         check("the well formed ids were looked up, the path was not",
-              asked.get("label_ids") == [row(1)["id"], row(2)["id"], "local-3f9c2a", "not-a-real-id"],
+              asked.get("label_ids") == [row(1)["id"], row(2)["id"], "local-3f9c2a", "not-a-real-id", elsewhere],
               str(asked.get("label_ids")))
+
+        section("route /sessions/labels / a single unreadable title is not a missing session")
+        api._CACHE.clear()
+        serve([row(1)], fail_ids={row(2)["id"]})
+        status, payload = labels(f"{row(1)['id']},{row(2)['id']}")
+        check("it still answers ok, because one failure is not the whole read",
+              status == 200 and payload.get("ok") is True, str(payload)[:160])
+        check("the failed id is absent from both maps, so the caller keeps its fallback",
+              row(2)["id"] not in (payload.get("labels") or {})
+              and row(2)["id"] not in (payload.get("missing") or []),
+              str(payload))
 
         section("route /sessions/labels / the cap and the empty list")
         api._CACHE.clear()
@@ -266,6 +293,8 @@ def main() -> int:
         section("docs / the read routes match the code this suite proves")
         docs = (PLUGIN / "docs" / "backend.md").read_text(encoding="utf-8")
         check("docs list /sessions/labels", "GET /sessions/labels" in docs)
+        check("docs say the labels route returns missing",
+              "returns `missing`" in docs or "`missing`" in docs, "labels missing note")
         check("docs say paused and done goals are visible",
               "Active, done and paused goals are all included" in docs)
         check("docs note the archived count excludes lineage children",

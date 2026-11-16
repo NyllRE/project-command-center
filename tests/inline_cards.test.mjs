@@ -64,6 +64,18 @@ vm.runInThisContext(
 
 const I = globalThis.__PCC_INLINE__
 
+// One whole function, from its `function` line to its top-level closing brace.
+function fnSource(name) {
+  const start = source.indexOf(`function ${name}(`)
+
+  assert.ok(start >= 0, `${name} missing from desktop/plugin.js`)
+  const end = source.indexOf('\n}\n', start)
+
+  assert.ok(end > start, `${name} has no closing brace`)
+
+  return source.slice(start, end + 3)
+}
+
 // --- what a reference IS -----------------------------------------------------
 
 test('a pull request URL is read as a pull request', () => {
@@ -574,4 +586,142 @@ test('the inline card code carries no em dash', () => {
 
   assert.doesNotMatch(block, /\u2014/)
   assert.doesNotMatch(card, /\u2014/)
+})
+
+// A medium the gate proved in a throwaway vm: a card said "this chat has no
+// project folder" whenever the board link row named a project, even while the
+// project list had not answered (or had failed). The state must come from the
+// project the list actually returned, not from the id the link row carried.
+// The real hook is sliced out and run against query stubs, so the two reads keep
+// their own answer.
+let boardRead
+let treeRead
+
+const hookContext = vm.createContext({
+  TREE_PREVIEW_LIMIT: 500,
+  QUERY_ROOT: 'pcc',
+  host: { request: () => Promise.resolve(null) },
+  profileParam: () => ({}),
+  useBoardLinksRead: () => boardRead,
+  useQuery: () => treeRead,
+  useValue: () => '',
+  paneAtom: name => ({ name }),
+  projectForPath: () => '' // a linked session never needs the cwd fallback
+})
+
+vm.runInContext(
+  `${fnSource('primaryPath')}
+${fnSource('projectFoldersOf')}
+${fnSource('linkProjectForSession')}
+${fnSource('sessionProjectChoice')}
+${fnSource('useInlineCardProject')}
+;globalThis.__PCC_HOOK__ = { useInlineCardProject }`,
+  hookContext,
+  { filename: PLUGIN }
+)
+
+const H = hookContext.__PCC_HOOK__
+
+function runInlineProject({ tree }) {
+  boardRead = {
+    data: { ok: true, links: [{ session_id: 's1', project_id: 'p1' }] },
+    isFetched: true,
+    isLoading: false
+  }
+  treeRead = tree
+
+  return H.useInlineCardProject('s1')
+}
+
+test('a linked session whose project list has not answered says loading, not "no folder"', () => {
+  const result = runInlineProject({ tree: { data: undefined, isFetched: false, isLoading: true } })
+
+  assert.equal(result.state, 'loading', 'the link row named a project; the folder has not arrived yet')
+  assert.equal(result.projectId, 'p1', 'and the id it named is still the project')
+  assert.equal(result.folder, '')
+})
+
+test('a linked session whose project list read FAILED says failed, not "no folder"', () => {
+  const result = runInlineProject({ tree: { data: undefined, isFetched: true, isLoading: false } })
+
+  assert.equal(result.state, 'failed', 'a broken read is not a chat without a project')
+  assert.equal(result.projectId, 'p1')
+})
+
+test('a linked session whose project was found is ready, with its folder', () => {
+  const result = runInlineProject({
+    tree: {
+      data: { ok: true, projects: [{ id: 'p1', label: 'Alpha', path: '/home/nyll/dev/alpha' }] },
+      isFetched: true,
+      isLoading: false
+    }
+  })
+
+  assert.equal(result.state, 'ready')
+  assert.equal(result.folder, '/home/nyll/dev/alpha')
+})
+
+// The view's pure table was already tested; these are the CALL-SITE values the
+// card actually feeds it. A read that has not settled is not a failed read, and
+// a failed read is not a thread that answered without this comment.
+function callSiteExpr(pattern, label) {
+  const match = source.match(pattern)
+
+  assert.ok(match, `${label} is missing from desktop/plugin.js`)
+
+  return match[0]
+}
+
+const evalExpr = (expr, vars) => vm.runInNewContext(`(${expr})`, vars)
+
+test('the inline card passes the thread read state it really computed', () => {
+  const failedExpr = callSiteExpr(/const detailFailed = [^\n]+/, 'detailFailed').replace('const detailFailed = ', '')
+  const fetchedExpr = callSiteExpr(/detailFetched: [^\n]+/, 'detailFetched').replace('detailFetched: ', '').replace(/,$/, '')
+
+  const waiting = { detailQuery: { isFetched: false }, detail: null }
+
+  assert.equal(evalExpr(failedExpr, waiting), false, 'a read that has not settled has not failed')
+  assert.equal(evalExpr(fetchedExpr, waiting), false, 'and the card is told the thread is still reading')
+  assert.equal(
+    I.ghInlineCardView({
+      ...COMMENT,
+      row: { title: 'Ship it' },
+      commentRow: null,
+      detailFetched: evalExpr(fetchedExpr, waiting),
+      detailFailed: evalExpr(failedExpr, waiting)
+    }).title,
+    'Reading the thread…',
+    'so a linked comment does not accuse GitHub of failing before it answers'
+  )
+
+  const failed = { detailQuery: { isFetched: true }, detail: null }
+
+  assert.equal(evalExpr(failedExpr, failed), true, 'a settled read with no thread is a failure')
+  assert.equal(evalExpr(fetchedExpr, failed), true, 'and the card knows the read ran')
+})
+
+test('a comment with no created_at takes the thread row age, not a blank', () => {
+  const view = I.ghInlineCardView({
+    ...COMMENT,
+    row: { title: 'Ship it' },
+    commentRow: { id: 1, body: 'first', author: 'alice' },
+    commentBody: 'first',
+    commentAuthor: 'alice',
+    commentWhen: '',
+    rowWhen: '3 days ago',
+    detailFetched: true
+  })
+
+  assert.equal(view.meta, 'Open · comment by alice · 3 days ago', 'the thread age is the fallback')
+
+  const empty = I.ghInlineCardView({
+    ...COMMENT,
+    row: { title: 'Ship it' },
+    commentRow: { id: 1, body: '', author: 'alice' },
+    commentWhen: '',
+    rowWhen: '3 days ago',
+    detailFetched: true
+  })
+
+  assert.equal(empty.meta, 'Open · comment · 3 days ago')
 })
