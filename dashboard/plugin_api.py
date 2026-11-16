@@ -62,16 +62,17 @@ quiet line instead of a bare status. Only a malformed path is a 400.
 ``GET /diagnose`` reports folder, git, token presence, gh login and a labelled
 probe per credential, which is how "why is my repo not loading" gets answered
 from inside the gateway.
-``GET /goals?session_ids=<id,id,...>`` answers the ACTIVE ``/goal`` on up to 60
+``GET /goals?session_ids=<id,id,...>`` answers the ``/goal`` on up to 60
 sessions in one read: one batched read per board poll instead of one
 ``session.control.read`` gateway round trip per card. It reads the persisted
 ``state_meta`` row through the PUBLISHED plugin API (``hermes_state``, a
 documented whole-module surface in ``hermes_cli/data/plugin_api.json``) with
 ``SessionDB(read_only=True)`` — never a private core import (catalog rule 9) and
-never a second writer beside the gateway's registry handle. Only an active goal
-is included, so a session with no goal (or a paused, done or cleared one) is
-absent; an unreadable state database is ``code: goals_unavailable`` with
-HTTP 200, never a 500.
+never a second writer beside the gateway's registry handle. An ``active`` goal,
+and a ``done`` or ``paused`` one (each row carries its ``status``, so the card
+can word a finished line quieter than live work), are included; a session with
+no goal, a ``cleared`` one or an unknown status is absent. An unreadable state
+database is ``code: goals_unavailable`` with HTTP 200, never a 500.
 
 Caching is one in process dict keyed by (owner, repo, endpoint, params) with a
 60 s TTL; with a token the board read revalidates with the stored ETag, and
@@ -4334,10 +4335,15 @@ async def icon(path: str = Query(..., description="Absolute path to the project 
 # would vanish from the board. One batched persisted read is both public and correct here.
 #
 # The row's shape is not trusted: it is parsed and type-checked here, and a row that is not a JSON
-# object (or has no string `status`) reads as no goal for that session, exactly as an unparseable
-# row did when `load_goal` parsed it. One unreadable session is skipped, never an error for the rest.
+# object (or carries a status this line cannot word) reads as no goal for that session, exactly as
+# an unparseable row did when `load_goal` parsed it. A row that predates `status` reads as active,
+# which is what `GoalState.from_json` defaults it to. One unreadable session is skipped, never an
+# error for the rest.
 
 _GOAL_ACTIVE = "active"
+# The three statuses a card has something to say about: live work, and the two that are over
+# (`cleared` is the user dismissing the goal, which must read as no goal at all).
+_GOAL_STATUSES = (_GOAL_ACTIVE, "done", "paused")
 # `hermes_cli.goals._meta_key`: the state_meta key holding one session's goal JSON.
 _GOAL_META_PREFIX = "goal:"
 # `GoalState.max_turns`' default (hermes_cli.goals.DEFAULT_MAX_TURNS), for rows that predate the field.
@@ -4406,13 +4412,24 @@ def _goal_gate(gate: dict[str, Any]) -> dict[str, Any]:
 
 
 def _goal_row(data: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    """The card's goal row, or None when this session has no ACTIVE goal.
+    """The card's goal row, or None when this session's stored goal is not one the line words.
+
+    An active goal keeps the line the card has always rendered. A done or paused one is still the
+    session's goal and must stay visible after the work ends (a finished goal looked like no goal
+    at all), so it answers too with its real ``status``: the renderer words that line quieter.
+    ``cleared`` means the user dismissed the goal and any other status is one this line cannot
+    word, so both are no goal. One ``state_meta`` row per session means one goal, never a history.
 
     Hermes tracks completion for the goal as a whole (the judge's verdict), not per criterion, so
     `subgoals_done` stays 0 while the goal is active: this route never invents progress the app
-    does not record. The gates are the machine-checked evidence and travel with the row.
+    does not record. `GoalState` carries no completion timestamp either (only `created_at` and
+    `last_turn_at`), so no `completed_at` is made up here. The gates are the machine-checked
+    evidence and travel with the row.
     """
-    if not isinstance(data, dict) or str(data.get("status", _GOAL_ACTIVE) or "") != _GOAL_ACTIVE:
+    if not isinstance(data, dict):
+        return None
+    status = str(data.get("status") or _GOAL_ACTIVE).strip().lower()
+    if status not in _GOAL_STATUSES:
         return None
     raw_subgoals = data.get("subgoals")
     subgoals = ([item.strip() for item in raw_subgoals
@@ -4425,7 +4442,7 @@ def _goal_row(data: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     updated = data.get("last_turn_at") or data.get("created_at") or 0
     return {
         "title": str(data.get("goal") or "").strip(),
-        "status": _GOAL_ACTIVE,
+        "status": status,
         "turns_used": _int(data.get("turns_used")),
         "max_turns": _int(data.get("max_turns") or _GOAL_DEFAULT_MAX_TURNS),
         "subgoals": subgoals,
@@ -4438,12 +4455,14 @@ def _goal_row(data: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
 @router.get("/goals")
 def goals(session_ids: str = Query("", description="Comma separated session ids, capped at 60")
           ) -> dict[str, Any]:
-    """The active goal on each of up to 60 sessions, in one read.
+    """The goal on each of up to 60 sessions, in one read.
 
     ``{"ok": true, "goals": {session_id: {title, status, turns_used, max_turns, subgoals,
-    subgoals_done, gates, updated_at}}}``. Only an ``active`` goal is included; a session with no
-    goal, a paused one, a done one and an unknown id are all simply absent, which is what makes the
-    card render no goal line. Ids that are not plain session-id shaped are dropped, not looked up.
+    subgoals_done, gates, updated_at}}}``. ``active``, ``done`` and ``paused`` goals are included,
+    each row carrying its real ``status`` so the card can keep live work loud and a finished or
+    paused goal quiet; a session with no goal, a ``cleared`` one and an unknown id are simply
+    absent, which is what makes the card render no goal line. Ids that are not plain session-id
+    shaped are dropped, not looked up.
 
     ``ok: false, code: "goals_unavailable"`` is an unreadable state database (or every read failing),
     never a 500: the Desktop shows one quiet note instead of a card-level error. A single session

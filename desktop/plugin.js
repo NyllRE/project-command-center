@@ -2615,6 +2615,19 @@ const S = {
     lineHeight: 1.35,
     color: 'var(--ui-text-tertiary)'
   },
+  // A done or paused goal: the same line one step quieter, on the muted token, so a finished goal
+  // stays legible in the row without reading as work in flight.
+  goalDone: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+    maxWidth: '100%',
+    fontSize: '0.6875rem',
+    lineHeight: 1.35,
+    color: 'var(--ui-text-quaternary)'
+  },
+  goalWord: { flex: 'none', color: 'var(--ui-text-tertiary)' },
   goalTitle: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: '0 1 auto' },
   goalNum: { flex: 'none', fontVariantNumeric: 'tabular-nums', color: 'var(--ui-text-quaternary)', whiteSpace: 'nowrap' },
   // The view header's one honesty note when GET /goals does not answer: no toast, no per-card mark.
@@ -3900,22 +3913,27 @@ function SortPicker({ sort }) {
   })
 }
 
-// One active /goal on one line: the target glyph, the title truncated by goalModel, the turn
-// budget and, only when the goal has criteria, how many are confirmed. The hover carries the full
-// title, the turn count and every gate's state. `data-pcc-noclick` is what keeps the handler that
-// owns this row from opening the session when this line is the thing that was clicked: the goal
-// line is information, never a second door into the session. Both row shapes honour it (the kanban
-// card's `closest` guard and the `RowButton` rows' own click guards below).
+// One /goal on one line: its glyph, the title truncated by goalModel, the turn budget and, only
+// when the goal has criteria, how many are confirmed. An active goal leads with the bare target;
+// a done or paused one says `done ·` (or `paused ·`) in the muted tone, so history sits beside
+// live work without competing with it. The hover carries the full title, the turn count and every
+// gate's state. `data-pcc-noclick` is what keeps the handler that owns this row from opening the
+// session when this line is the thing that was clicked: the goal line is information, never a
+// second door into the session. Both row shapes honour it (the kanban card's `closest` guard and
+// the `RowButton` rows' own click guards below).
 function GoalMeta({ goal }) {
   if (!goal) return null
+  const word = goalWord(goal)
 
   return jsx(Tip, {
     label: goal.tip,
     children: jsxs('span', {
+      'data-pcc-goal-status': goal.state,
       'data-pcc-noclick': 'true',
-      style: S.goalMeta,
+      style: goal.state === 'active' ? S.goalMeta : S.goalDone,
       children: [
-        jsx(Codicon, { name: 'target', size: '0.6875rem', style: { flex: 'none' } }),
+        jsx(Codicon, { name: goalGlyph(goal), size: '0.6875rem', style: { flex: 'none' } }),
+        word ? jsx('span', { style: S.goalWord, children: `${word} ·` }) : null,
         jsx('span', { style: S.goalTitle, children: goal.short }),
         jsx('span', {
           style: S.goalNum,
@@ -10572,12 +10590,39 @@ function useProjectBranches(projects) {
 }
 
 // session-goals:begin
-// The active-goal line, pure: one row from GET /goals in, the line model out. Every surface (the
-// kanban card, the table row, the project detail row, the project column row) renders this model,
-// so a truncated title or a turn count can never differ between them. No renderer, no imports:
-// the suites slice this block out and run it.
+// The goal line, pure: one row from GET /goals in, the line model out. Every surface (the kanban
+// card, the table row, the project detail row, the project column row) renders this model, so a
+// truncated title or a turn count can never differ between them. No renderer, no imports: the
+// suites slice this block out and run it.
 const GOAL_IDS_LIMIT = 60
 const GOAL_TITLE_CHARS = 44
+// The statuses the route answers and this line words: live work, plus the two that are over. A
+// done or paused goal is still the session's goal, so it stays on the card as quiet history.
+const GOAL_STATUSES = ['active', 'done', 'paused']
+
+// A row's status, normalized: a row that predates the field reads as active (what GoalState
+// defaulted it to), and a status this line cannot word reads as active rather than inventing one.
+function goalState(row) {
+  const status = String((row && row.status) || '').trim().toLowerCase()
+
+  return GOAL_STATUSES.includes(status) ? status : 'active'
+}
+
+// The glyph a line leads with: the target for live work, a check for a finished goal, a clock for
+// a paused one. Codicon names only, so the card and the table cannot drift apart.
+function goalGlyph(goal) {
+  if (!goal) return 'target'
+
+  return goal.state === 'done' ? 'check' : goal.state === 'paused' ? 'clock' : 'target'
+}
+
+// The word a non-live line says in front of its title. Empty for an active goal: that line stays
+// exactly as it always rendered.
+function goalWord(goal) {
+  if (!goal) return ''
+
+  return goal.state === 'done' ? 'done' : goal.state === 'paused' ? 'paused' : ''
+}
 
 function goalTitleShort(text, max = 44) {
   const flat = String(text || '').replace(/\s+/g, ' ').trim()
@@ -10608,6 +10653,7 @@ function goalModel(row) {
   const title = String(row.title || '').replace(/\s+/g, ' ').trim()
 
   if (!title) return null
+  const state = goalState(row)
   const turns = Math.max(0, Number(row.turns_used) || 0)
   const maxTurns = Math.max(0, Number(row.max_turns) || 0)
   const subgoals = Array.isArray(row.subgoals) ? row.subgoals.length : Math.max(0, Number(row.subgoals) || 0)
@@ -10638,7 +10684,8 @@ function goalModel(row) {
     gates,
     maxTurns,
     short: goalTitleShort(title, GOAL_TITLE_CHARS),
-    status: String(row.status || ''),
+    state,
+    status: state,
     subgoals,
     subgoalsText,
     tip,

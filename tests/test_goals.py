@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The /goals route: one batched read of each session's ACTIVE /goal.
+"""The /goals route: one batched read of each session's goal (active, done or paused).
 
 Plain Python like the other suites, no pytest: the plugin router is mounted on a bare FastAPI app
 and driven with TestClient. The route reads the persisted ``state_meta`` row through the published
@@ -137,21 +137,45 @@ def main() -> int:
         check("the reader was asked for that one id", asked == ["20261113_212605_66fa65"], str(asked))
 
         # --- which goals qualify ------------------------------------------------
-        section("route / only an active goal is included")
+        section("route / active, done and paused are included, each with its own status")
         api._CACHE.clear()
         serve({
             "s-active": goal("still running", status="active"),
             "s-paused": goal("paused one", status="paused"),
             "s-done": goal("finished one", status="done"),
-            "s-cleared": goal("archived one", status="cleared")
+            "s-cleared": goal("archived one", status="cleared"),
+            "s-weird": goal("unknown status", status="teleported")
         })
-        code, body = read("s-active,s-paused,s-done,s-cleared,s-unknown")
+        code, body = read("s-active,s-paused,s-done,s-cleared,s-weird,s-unknown")
         found = body.get("goals") or {}
-        print(f"  goals: {sorted(found)}")
-        check("the active goal is included, every other status is absent",
-              list(found) == ["s-active"], str(sorted(found)))
+        print(f"  goals: {json.dumps(found, default=str)}")
+        check("a live goal, a finished one and a paused one all answer",
+              sorted(found) == ["s-active", "s-done", "s-paused"], str(sorted(found)))
+        check("each row carries the status it was stored with",
+              (found.get("s-active") or {}).get("status") == "active"
+              and (found.get("s-done") or {}).get("status") == "done"
+              and (found.get("s-paused") or {}).get("status") == "paused", str(found))
+        check("a cleared goal is a dismissal, and an unknown status is not worded: both absent",
+              "s-cleared" not in found and "s-weird" not in found, str(sorted(found)))
         check("a session with no goal and an unknown id are simply absent",
               "s-unknown" not in found and code == 200 and body.get("ok") is True, str(sorted(found)))
+
+        section("route / a finished goal is a whole row, not just its status")
+        api._CACHE.clear()
+        done_row = goal("Ship the finished thing", status="done", turns=9, budget=15,
+                        subgoals=["one", "two"], gates=[gate])
+        done_row["completed_at"] = 1_700_000_900.0  # not a GoalState field: must not be echoed
+        serve({"s-done": done_row})
+        code, body = read("s-done")
+        row = (body.get("goals") or {}).get("s-done") or {}
+        print(f"  done: {json.dumps(row, default=str)}")
+        check("a done row keeps the title, turns, criteria and gates",
+              row.get("title") == "Ship the finished thing" and row.get("turns_used") == 9
+              and row.get("max_turns") == 15 and row.get("subgoals") == ["one", "two"]
+              and row.get("gates") == [{"command": "pytest -q", "attempts": 2, "last_exit_code": 0}],
+              str(row))
+        check("GoalState has no completion timestamp, so none is invented",
+              "completed_at" not in row, str(sorted(row)))
 
         code, empty = read("")
         check("no ids is ok:true and no goals, not an error",
@@ -270,8 +294,10 @@ def main() -> int:
               and (found.get("real-1") or {}).get("title") == "A real persisted goal"
               and (found.get("real-1") or {}).get("turns_used") == 6
               and (found.get("real-1") or {}).get("max_turns") == 30, str(found))
-        check("a done row and a session with no row stay absent",
-              "real-done" not in found and "real-missing" not in found, str(sorted(found)))
+        check("a done row answers with status done, and a session with no row stays absent",
+              (found.get("real-done") or {}).get("status") == "done"
+              and (found.get("real-done") or {}).get("title") == "done"
+              and "real-missing" not in found, str(sorted(found)))
 
         section("route / the answer is cached 30 s under the sorted id list")
         api._CACHE.clear()

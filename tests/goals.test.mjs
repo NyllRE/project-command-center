@@ -1,4 +1,5 @@
-// Proof for the active-goal line on every command-center surface.
+// Proof for the goal line on every command-center surface: live work loud, a finished or paused
+// goal muted but still there.
 //
 // The pure half is sliced out of desktop/plugin.js and executed here, so the line model a card
 // renders is the object the page really builds, not a hand-written fixture. The parts that only
@@ -59,20 +60,25 @@ vm.runInThisContext(
   `${laneBlock}\n${kanbanBlock}\n${goalsBlock}\n${fn('toMs')}\n${fn('stampMs')}\n${fn('sessionStamp')}\n${fn('buildKanbanCard')}
 ;globalThis.__PCC_GOALS__ = {
     GOAL_IDS_LIMIT,
+    GOAL_STATUSES,
     goalCounts,
     goalGateState,
+    goalGlyph,
     goalModel,
     goalReadKey,
+    goalState,
     goalTitleShort,
+    goalWord,
     buildKanbanCard
   }`,
   { filename: PLUGIN }
 )
 const G = globalThis.__PCC_GOALS__
 
-// The payload GET /goals answers for an active goal. `subgoals_done` is 0 while the goal is active,
+// The payload GET /goals answers for a goal. `subgoals_done` is 0 while the goal is active,
 // because Hermes records completion for the goal, not per criterion; the fixture below raises it
-// once to prove the model clamps and renders whatever the route sends.
+// once to prove the model clamps and renders whatever the route sends. `status` is the route's
+// real field: active, done or paused.
 const goalRow = (over = {}) => ({
   title: 'Fix the login redirect loop',
   status: 'active',
@@ -149,6 +155,54 @@ test('no goal renders nothing: null, an empty row and a blank title are all no l
   assert.equal(card.title, 'Fix the login redirect loop')
 })
 
+test('a done goal is worded done, never as the active line', () => {
+  const done = G.goalModel(goalRow({ status: 'done', subgoals_done: 2, turns_used: 9 }))
+
+  assert.equal(done.state, 'done')
+  assert.equal(done.status, 'done')
+  assert.equal(G.goalWord(done), 'done')
+  assert.equal(G.goalGlyph(done), 'check')
+  // The counts survive: a finished goal still says how it got there, it just sits quieter.
+  assert.equal(G.goalCounts(done), '9/20 · 2/2')
+  // And it is not the live line, whatever the payload says.
+  assert.notEqual(G.goalWord(done), '')
+  assert.notEqual(G.goalGlyph(done), 'target')
+
+  const card = G.buildKanbanCard(cardInput({ goal: goalRow({ status: 'done' }) }))
+
+  assert.equal(card.goal.state, 'done', 'the card carries the finished state, not active')
+  assert.equal(G.goalWord(card.goal), 'done')
+})
+
+test('a paused goal says paused, on its own glyph', () => {
+  const paused = G.goalModel(goalRow({ status: 'paused' }))
+
+  assert.equal(paused.state, 'paused')
+  assert.equal(G.goalWord(paused), 'paused')
+  assert.equal(G.goalGlyph(paused), 'clock')
+  assert.equal(G.goalCounts(paused), '4/20 · 0/2')
+})
+
+test('an active goal keeps the bare target and no word', () => {
+  const active = G.goalModel(goalRow())
+
+  assert.equal(active.state, 'active')
+  assert.equal(G.goalWord(active), '')
+  assert.equal(G.goalGlyph(active), 'target')
+})
+
+test('status is normalized: a missing one is active, an unknown one is not invented', () => {
+  assert.equal(G.goalState({}), 'active')
+  assert.equal(G.goalState({ status: '' }), 'active')
+  assert.equal(G.goalState({ status: ' ACTIVE ' }), 'active')
+  assert.equal(G.goalState({ status: 'done' }), 'done')
+  assert.equal(G.goalState({ status: 'paused' }), 'paused')
+  // The route keeps cleared and unknown statuses out; if one arrives anyway it reads as live
+  // rather than as a wording this line never learned.
+  assert.equal(G.goalState({ status: 'cleared' }), 'active')
+  assert.equal(G.goalModel(goalRow({ status: 'teleported' })).state, 'active')
+})
+
 test('long titles truncate on a word boundary and short ones are untouched', () => {
   const short = 'Ship the sidebar'
   const long = 'Make the session kanban show the active goal on every card and every row'
@@ -161,8 +215,10 @@ test('long titles truncate on a word boundary and short ones are untouched', () 
   assert.ok(long.startsWith(title.slice(0, -1)), 'the kept text is the original prefix')
   // The model carries both: the truncated form for the line, the full one for the hover.
   const model = G.goalModel(goalRow({ title: long }))
+  const doneModel = G.goalModel(goalRow({ title: long, status: 'done' }))
 
   assert.equal(model.short, title)
+  assert.equal(doneModel.short, title, 'a finished goal truncates exactly like a live one')
   assert.equal(model.title, long)
   assert.ok(model.tip.startsWith(long), 'the hover gives the whole title')
   // A single word longer than the budget still truncates instead of vanishing.
@@ -229,12 +285,25 @@ test('the card renders the line under the meta, and the line never opens the ses
   assert.match(card, /data-pcc-noclick/, 'the card click handler still exempts the goal line')
   const goal = fn('GoalMeta')
 
-  assert.match(goal, /name: 'target'/, 'a target-style codicon, not an invented mark')
+  assert.match(goal, /name: goalGlyph\(goal\)/, 'the glyph comes from the one shared helper')
   assert.match(goal, /'data-pcc-noclick': 'true'/, 'the line itself is exempt from the card click')
   assert.match(goal, /children: goal\.short/, 'the truncated title is what the line shows')
   assert.match(goal, /children: goalCounts\(goal\)/, 'the counts come from the one shared helper')
   assert.match(goal, /label: goal\.tip/, 'the hover carries the full text and the gate state')
   assert.doesNotMatch(goal, /onClick|onOpenSession|onOpen\(/, 'the goal line has no click of its own')
+
+  // A finished or paused line says its word in front of the title, on the quieter style, and the
+  // active line still renders exactly the old style. Both assertions are slices because the styles
+  // are object literals beside the component, not something a DOM-free run can measure.
+  assert.match(goal, /children: `\$\{word\} ·`/, 'the word is prefixed, with the separator')
+  assert.match(goal, /style: goal\.state === 'active' \? S\.goalMeta : S\.goalDone/,
+    'a finished goal takes the muted style, an active one its old one')
+  assert.match(source, /goalDone: \{[\s\S]{0,400}?color: 'var\(--ui-text-quaternary\)'/,
+    'the finished line uses the existing muted token, not a new colour')
+  const word = fn('goalWord')
+
+  assert.match(word, /'done'/, 'a done goal says done')
+  assert.match(word, /'paused'/, 'a paused goal says paused')
 })
 
 test('one batched read per view, never a gateway read per card', () => {
