@@ -1,14 +1,17 @@
-// Proof for the three board fixes that are about STATE, not layout: the running-session
+// Proof for the board fixes that are about STATE, not layout: the running-session
 // ring on a Status card, the drop target a drag is actually over, and the archived
 // sessions the gateway will not list.
 //
-// There is no renderer harness in this repo, so the layout claims are pinned as source
-// invariants that FAIL when the defect comes back. Each assertion here exists because
-// the defect shipped once:
+// There is no renderer harness in this repo, so the LAYOUT claims are pinned as
+// source invariants that FAIL when the defect comes back. The ARCHIVED data claims
+// are executed instead: the `pcc-archived` block is sliced out of the live file and
+// run in a vm, because the footer's words (a failed read's reason, a capped page's
+// "of", a Projects page's unplaced count) are decisions, not markup.
 //   - the ring was on every Projects card and on no Status card;
 //   - the column's border was inline, so `.pcc-kcol[data-drop="true"]` could never win
 //     and the drop target was invisible while the folded rail beside it lit up;
-//   - archived sessions were absent from every read the board had.
+//   - archived sessions were absent from every read the board had;
+//   - the footer printed a total it had not drawn, and a failed read printed zero.
 //
 // Run with:
 //   node --test tests/archived_sessions.test.mjs
@@ -18,6 +21,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = resolve(HERE, '..')
@@ -26,6 +30,38 @@ const API = join(ROOT, 'dashboard', 'plugin_api.py')
 
 const source = readFileSync(PLUGIN, 'utf8')
 const api = readFileSync(API, 'utf8')
+
+// The archived half's pure data, sliced out of the live file and run here. These
+// cases used to be source regexes, which stayed green while the footer reported a
+// total it had never drawn; now the model is executed.
+function block(begin, end) {
+  const at = source.indexOf(begin)
+  const to = source.indexOf(end)
+
+  assert.ok(at >= 0, `${begin} missing from desktop/plugin.js`)
+  assert.ok(to > at, `${end} missing or before ${begin}`)
+
+  return source.slice(at, to + end.length)
+}
+
+const archivedBlock = block('// pcc-archived:begin', '// pcc-archived:end')
+// `archivedPlacement` answers "which project owns this folder", so it needs the
+// real longest-folder matcher. Slice it from the live file instead of copying it.
+const projectForPathSource = source.slice(
+  source.indexOf('function projectForPath('),
+  source.indexOf('function projectFoldersOf(')
+)
+
+vm.runInThisContext(`${archivedBlock}\n${projectForPathSource}
+;globalThis.__PCC_ARCHIVED__ = {
+  archivedRead,
+  archivedToggleView,
+  archivedFooterModel,
+  archivedPlacement,
+  mergeSessionCards
+}`, { filename: PLUGIN })
+
+const A = globalThis.__PCC_ARCHIVED__
 
 const cardSource = () => source.slice(source.indexOf('function KanbanCard('), source.indexOf('function KanbanColumn('))
 const columnSource = () => source.slice(source.indexOf('function KanbanColumn('), source.indexOf('function KanbanTable('))
@@ -72,13 +108,36 @@ test('the hovered lane says the drop will land there, in words', () => {
   assert.match(source, /  kdropHint: \{/, 'the hint style must exist')
 })
 
-test('the hint has air above it and arrives instead of snapping in', () => {
-  // The header's border sat directly on the hint, and an instant block of text
-  // appearing under the cursor read as a glitch rather than as feedback.
-  assert.match(source, /  kdropHint: \{[\s\S]{0,400}?margin: '8px 10px 8px'/, 'the hint needs space above it')
+test('the whole column accepts the drop, so no strip is a dead zone', () => {
+  const column = columnSource()
+
+  // The handlers are on the OUTER `.pcc-kcol` element: the header, the hint and
+  // the card area are one target, so releasing on the hint cannot snap the card
+  // back with no drop and no toast.
+  assert.match(column, /className: 'pcc-kcol',[\s\S]{0,320}?onDragOver: event => \{/, 'the column owns the drag handlers')
+  assert.match(column, /className: 'pcc-kcol',[\s\S]{0,420}?onDrop: event => \{/, 'the column owns the drop handler')
+  assert.match(column, /className: 'pcc-kcol',[\s\S]{0,320}?onDragLeave: event => \{/, 'and the leave that clears the lane')
+  // The body must NOT carry its own handlers: a bubbling inner onDrop followed by
+  // the column's would move the card twice.
+  const body = column.slice(column.indexOf('style: S.kcolBody'))
+  const bodyBeforeChildren = body.slice(0, body.indexOf('children:'))
+
+  assert.doesNotMatch(bodyBeforeChildren, /onDrop|onDragOver|onDragLeave/, 'the body is not a second drop target')
+})
+
+test('the hint mounts inside the card area, so showing it cannot fire dragleave', () => {
+  const column = columnSource()
+  const bodyAt = column.indexOf('style: S.kcolBody')
+  const hintAt = column.indexOf("className: 'pcc-kdrop-hint'")
+
+  assert.ok(bodyAt >= 0, 'the body must exist')
+  assert.ok(hintAt > bodyAt, 'the hint renders inside the body, not between header and body')
+  // ...and it adds no margin that pushes the body's box: the body is `flex: 1 1 0`
+  // and its position does not move, which is what ended the flicker loop.
+  assert.match(source, /  kdropHint: \{[\s\S]{0,300}?margin: '0 0 2px'/, 'the hint sits in the body flow')
   assert.match(source, /@keyframes pcc-hint-in \{/, 'the hint needs its own animation')
   assert.match(source, /\.pcc-kdrop-hint \{ animation: pcc-hint-in/, 'the animation must be applied')
-  assert.match(columnSource(), /className: 'pcc-kdrop-hint'/, 'the hint element must carry the class')
+  assert.match(column, /className: 'pcc-kdrop-hint'/, 'the hint element must carry the class')
   // And reduced motion wins: a drag is not a place to insist on an animation.
   assert.match(source, /\.pcc-kdrop-hint, \.pcc-kcard\[data-dropped="true"\] \{ animation: none !important; \}/, 'reduced motion must disable it')
 })
@@ -89,7 +148,11 @@ test('only the card that landed animates, and only once', () => {
   assert.match(source, /\.pcc-kcard\[data-dropped="true"\] \{ animation: pcc-drop-in/, 'and be applied')
   // Set on drop, cleared on a timer: a card that keeps the flag replays the
   // animation on every re-render (each poll), which looks like a nervous tick.
-  assert.match(source, /if \(card && card\.id\) setDroppedId\(String\(card\.id\)\)/, 'a drop records the card')
+  assert.match(
+    source,
+    /if \(card && card\.id && card\.projectId && card\.lane !== laneId\) setDroppedId\(String\(card\.id\)\)/,
+    'only a real lane change on a card with a project animates'
+  )
   assert.match(source, /setTimeout\(\(\) => setDroppedId\(''\), 400\)/, 'and the flag is cleared')
 })
 
@@ -102,12 +165,18 @@ test('the column is still the drop target it was, not a click-through', () => {
 
 // --- archived sessions --------------------------------------------------------
 
-test('the archived read is the plugin route, because session.list cannot answer', () => {
+test('the archived read is the plugin route, and its total matches the listing', () => {
   // The gateway method lists with `archived_only=False` and exposes no flag for it,
   // so a plugin-side read is the only honest source.
   assert.match(api, /@router\.get\("\/sessions\/archived"\)/, 'the route must exist')
   assert.match(api, /archived_only=True/, 'it must ask the store for archived rows')
-  assert.match(api, /session_count\(archived_only=True\)/, 'the total must be the real count, not the page size')
+  // The listing omits lineage children; the total must ask for the SAME filter or
+  // it counts rows the page can never return (1,944 against a 677-row listing).
+  assert.match(
+    api,
+    /session_count\(archived_only=True, exclude_children=True\)/,
+    'the total must be the count the listing can return, not the lineage-inclusive count'
+  )
   assert.match(api, /"code": "sessions_unavailable"/, 'an unreadable store is a sentence, not a 500')
   // The frontend's cap has to match the route's, or every request 422s.
   const cap = Number((api.match(/ARCHIVED_MAX = (\d+)/) || [])[1])
@@ -116,41 +185,108 @@ test('the archived read is the plugin route, because session.list cannot answer'
   assert.match(source, new RegExp(`const ARCHIVED_LIMIT = ${cap}\\b`), 'the two caps must be the same number')
 })
 
-test('the switch is in both toolbars and both footers, and is disabled while broken', () => {
-  const footers = [...source.matchAll(/jsx\(ArchivedFooter, \{/g)]
-  const toggles = [...source.matchAll(/jsx\(ArchivedToggle, \{/g)]
+test('a failed archived read says so, names the reason, and offers Retry', () => {
+  // "0 archived" would read as "nothing is hidden" and quietly close the question.
+  const failed = A.archivedRead({ ok: false, code: 'sessions_unavailable', error: 'state.db is locked.' }, true, null)
 
-  assert.equal(footers.length, 2, 'Status and Projects must both carry the count')
-  assert.equal(toggles.length, 2, 'and both must offer the button a hand goes looking for')
-  // A filter that can be turned on while its source is unreadable shows an empty
-  // board; this one explains itself and stays off until the read answers.
-  assert.match(source, /disabled: archived\.failed/, 'the toggle must refuse while the read is broken')
-  assert.match(source, /Archived sessions could not be read\. Use Retry under the board\./, 'and say where to fix it')
-  assert.match(source, /function setArchivedFilter\(/, 'both views write the filter through one function')
-  // An archived card that looks like a live one is a trap: the rows say so.
-  assert.match(source, /card\.archived\s*\n?\s*\? jsx\('span', \{ style: \{ \.\.\.S\.chip, color: 'var\(--ui-orange\)' \}, children: 'Archived' \}/, 'the kanban card must be marked')
-  assert.match(source, /session\.archived\s*\n?\s*\? jsx\('span', \{ style: \{ \.\.\.S\.chip, color: 'var\(--ui-orange\)' \}, children: 'Archived' \}/, 'the project row must be marked')
+  assert.equal(failed.failed, true)
+  assert.deepEqual(failed.rows, [], 'a failure is not a page of rows')
+  assert.equal(failed.total, 0, 'and not a confident zero to print')
+  assert.equal(failed.reason, 'state.db is locked', 'the backend sentence survives')
+
+  const model = A.archivedFooterModel({ failed: true, reason: failed.reason, on: false, shown: 0, total: 0 })
+
+  assert.equal(model.text, 'Archived sessions could not be read: state.db is locked.')
+  assert.equal(model.label, 'Retry', 'the same control must retry')
+  assert.match(source, /archived\.query\.refetch\(\)/, 'and the control calls refetch')
+
+  // A transport error is a reason too, not a blank.
+  assert.equal(A.archivedRead(undefined, true, new Error('REST 503')).reason, 'REST 503')
+  // Before the first read settles, nothing is failed and nothing is claimed.
+  assert.equal(A.archivedRead(undefined, false, null).failed, false)
+})
+
+test('the archived filter says what it shows, and refuses to turn on while broken', () => {
+  const off = A.archivedFooterModel({ failed: false, on: false, shown: 0, total: 7 })
+  const on = A.archivedFooterModel({ failed: false, on: true, shown: 7, total: 7 })
+  const capped = A.archivedFooterModel({ failed: false, on: true, shown: 300, total: 677 })
+
+  assert.equal(off.text, '7 archived sessions')
+  assert.equal(off.label, 'Show')
+  assert.equal(on.text, 'Showing 7 archived sessions')
+  assert.equal(on.label, 'Hide')
+  assert.equal(capped.text, 'Showing 300 of 677 archived sessions', 'a capped page never claims the store size')
+
+  const broken = A.archivedToggleView({ failed: true, total: 0, on: false })
+
+  assert.equal(broken.disabled, true, 'the filter cannot be turned on while its source failed')
+  assert.match(broken.title, /Retry under the board/, 'and says where the fix is')
+  assert.equal(A.archivedToggleView({ failed: false, total: 3, on: false }).disabled, false)
+  assert.match(A.archivedToggleView({ failed: false, total: 3, on: false }).title, /Show 3 archived sessions/)
+})
+
+test('Projects says how many archived rows it could not place, instead of "all shown"', () => {
+  // A row in no tree and no link row belongs to no project column. The page used
+  // to skip it and print the read's total as if every row had been drawn.
+  const placed = A.archivedPlacement(
+    [
+      { id: 'a1', cwd: '/repo/one' },
+      { id: 'a2', cwd: '/nowhere' },
+      { id: 'a1', cwd: '/repo/one' }
+    ],
+    new Map(),
+    [{ id: 'p1', path: '/repo/one' }],
+    new Set()
+  )
+
+  assert.equal(placed.byProject.get('p1').length, 1, 'the placed row lands once')
+  assert.equal(placed.unplaced, 1, 'the row with no project is counted, not forgotten')
+  assert.equal(placed.duplicates, 1, 'a repeated id is a duplicate, never a second card')
+
+  const model = A.archivedFooterModel({ failed: false, on: true, shown: 6, total: 7, unplaced: 1 })
+
+  assert.equal(model.text, 'Showing 6 of 7 archived sessions; 1 belongs to no project (see Status).')
+
+  // The link row wins over cwd, and a live id is deduped out of the archived set.
+  const linked = A.archivedPlacement(
+    [{ id: 'a3', cwd: '/repo/one' }, { id: 'live1', cwd: '/repo/one' }],
+    new Map([['a3', { project_id: 'p2' }]]),
+    [{ id: 'p1', path: '/repo/one' }],
+    new Set(['live1'])
+  )
+
+  assert.equal(linked.byProject.get('p2').length, 1)
+  assert.equal(linked.byProject.has('p1'), false, 'a live id does not become an archived card again')
+  assert.equal(linked.duplicates, 1)
+})
+
+test('live and archived cards merge to one card per id, live first', () => {
+  const merged = A.mergeSessionCards(
+    [{ id: 's1', title: 'live' }],
+    [{ id: 's1', title: 'archived' }, { id: 's2', title: 'only archived' }]
+  )
+
+  assert.deepEqual(merged.map(card => card.id), ['s1', 's2'])
+  assert.equal(merged[0].title, 'live', 'the gateway row wins for an id both reads returned')
 })
 
 test('the archived rows ride the real card builder, with the folders to place them', () => {
   // A hand-built card would drift from the six rules the builder owns; feeding it the
   // rows is what makes an archived card draggable and lane-correct like any other.
-  assert.match(source, /kanbanCardsFrom\(archived\.rows, \{/, 'the archived rows go through the builder')
-  assert.match(source, /kanbanCardsFrom\(archivedState\.rows, \{|archivedState\.rows\)/, 'the projects view reads the same rows')
+  assert.match(source, /kanbanCardsFrom\(archived\.rows, \{/, 'the Status view sends the archived rows through the builder')
+  // The Projects view places the same rows with the same cwd rule, through the one
+  // placement helper that counts what it could not place.
+  assert.match(source, /archivedPlacement\(showArchived \? archivedState\.rows : \[\], linkBySession, archivedFolders, liveSessionIds\)/)
   // The cwd fallback is the only thing that names a project for a session in no tree.
   assert.match(source, /session\.cwd && Array\.isArray\(source\.folders\) \? projectForPath\(source\.folders, session\.cwd\)/, 'the builder needs the folders')
+  // An archived card that looks like a live one is a trap: both row shapes say so.
+  assert.match(source, /card\.archived\s*\n?\s*\? jsx\('span', \{ style: \{ \.\.\.S\.chip, color: 'var\(--ui-orange\)' \}, children: 'Archived' \}/, 'the kanban card must be marked')
+  assert.match(source, /session\.archived\s*\n?\s*\? jsx\('span', \{ style: \{ \.\.\.S\.chip, color: 'var\(--ui-orange\)' \}, children: 'Archived' \}/, 'the project row must be marked')
 })
 
 test('the archived filter survives a reload like every other stored choice', () => {
   assert.match(source, /\$showArchived\.set\(readShowArchived\(\)\)/, 'restoreStoredState must seed the filter')
   assert.match(source, /const ARCHIVED_KEY = 'kanbanShowArchived\.v1'/, 'the key is versioned like the others')
-})
-
-test('a failed archived read is not zero archived sessions', () => {
-  // "0 archived" would read as "nothing is hidden" and quietly close the question.
-  assert.match(source, /failed: Boolean\(query\.isFetched && !payload\)/, 'the hook must expose the failure')
-  assert.match(source, /Archived sessions could not be read/, 'the footer must say it')
-  assert.match(source, /archived\.query\.refetch\(\)/, 'and the same control must retry')
 })
 
 test('the code this pass added carries no em dash', () => {

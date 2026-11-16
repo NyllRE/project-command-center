@@ -67,6 +67,7 @@ vm.runInContext(
 ${fn('projectForPath')}
 ${fn('projectFoldersOf')}
 ${fn('linkProjectForSession')}
+${fn('sessionProjectChoice')}
 ${fn('focusedSessionId')}
 ${fn('focusedCwd')}
 ${fn('focusedProjectId')}

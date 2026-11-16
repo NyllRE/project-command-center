@@ -55,7 +55,9 @@ vm.runInThisContext(
   ghInlineRepoText,
   ghInlineAnchor,
   ghInlineComment,
-  ghInlineExcerpt
+  ghInlineExcerpt,
+  ghInlineCommentsRead,
+  ghInlineCardView
 }`,
   { filename: PLUGIN }
 )
@@ -282,6 +284,153 @@ test('a folder that cannot be read says WHY, never a guessed diagnosis', () => {
   assert.equal(I.ghInlineRepoText({ code: 'git_failed', error: 'git timed out' }), 'git timed out')
   assert.equal(I.ghInlineRepoText({ code: 'git_failed' }), 'could not read this folder')
   assert.equal(I.ghInlineRepoText(null), 'could not read this folder')
+})
+
+// --- the card's one branch table ---------------------------------------------
+// Every lie the card told lived in a title chain and a meta chain that could
+// disagree. `ghInlineCardView` is now the only decision; these cases are the
+// states it has to tell apart.
+
+const COMMENT = { isComment: true, lookLabel: 'Open', owner: 'acme', repo: 'app' }
+
+test('a failed thread read says it failed, with the backend sentence, not "not in thread"', () => {
+  const view = I.ghInlineCardView({
+    ...COMMENT,
+    row: { title: 'Ship it' },
+    commentRow: null,
+    detailFetched: true,
+    detailFailed: true,
+    detailError: 'GitHub did not answer this read.',
+    comments: 0,
+    commentsTotal: 0
+  })
+
+  assert.equal(view.title, 'Could not read the thread')
+  assert.match(view.meta, /GitHub did not answer this read\./)
+  assert.equal(view.tone, 'error', 'a failure is the red state')
+
+  // The `ok:false` payload's own sentence wins over a generic one.
+  const payload = I.ghInlineCardView({
+    ...COMMENT,
+    row: { title: 'Ship it' },
+    detailFetched: true,
+    detailFailed: true,
+    detailError: 'The token cannot read this repository.',
+    comments: 0,
+    commentsTotal: 0
+  })
+
+  assert.match(payload.meta, /The token cannot read this repository\./)
+})
+
+test('a thread read that never runs names why, instead of reading forever', () => {
+  const other = I.ghInlineCardView({
+    ...COMMENT,
+    folder: '/repo',
+    projectState: 'ready',
+    row: null,
+    repo: { owner: 'acme', repo: 'other' },
+    sameRepo: false,
+    repoReading: false,
+    loading: false
+  })
+
+  assert.equal(other.title, 'Comment')
+  assert.match(other.meta, /another repository/)
+  assert.doesNotMatch(other.meta, /Reading the thread/, 'a read that cannot run is not "reading"')
+
+  // No project folder is a different sentence from a failed project read.
+  const noFolder = I.ghInlineCardView({ ...COMMENT, folder: '', projectState: 'ready', row: null })
+  const loadingProject = I.ghInlineCardView({ ...COMMENT, folder: '', projectState: 'loading', row: null })
+  const failedProject = I.ghInlineCardView({ ...COMMENT, folder: '', projectState: 'failed', row: null })
+
+  assert.equal(noFolder.title, 'Comment')
+  assert.match(noFolder.meta, /no project folder/)
+  assert.match(loadingProject.meta, /Reading this chat's project/)
+  assert.match(failedProject.meta, /could not read this chat's project/)
+  assert.equal(failedProject.tone, 'error')
+})
+
+test('a missing number and a failed refs read are their own states', () => {
+  const missing = I.ghInlineCardView({
+    ...COMMENT,
+    folder: '/repo',
+    projectState: 'ready',
+    row: null,
+    repo: { owner: 'acme', repo: 'app' },
+    sameRepo: true,
+    loading: false,
+    missing: true
+  })
+
+  assert.equal(missing.title, 'Comment', 'a comment card stays a comment, and the meta names the missing number')
+  assert.match(missing.meta, /no such number/)
+
+  const failure = I.ghInlineCardView({
+    ...COMMENT,
+    folder: '/repo',
+    projectState: 'ready',
+    row: null,
+    repo: { owner: 'acme', repo: 'app' },
+    sameRepo: true,
+    loading: false,
+    failure: 'GitHub did not answer this read.'
+  })
+
+  assert.equal(failure.title, 'Could not read this reference')
+  assert.match(failure.meta, /GitHub did not answer this read\./)
+  assert.equal(failure.tone, 'error')
+})
+
+test('"not in this thread" is said only after a read, and counts what was read', () => {
+  const view = I.ghInlineCardView({
+    ...COMMENT,
+    row: { title: 'Ship it' },
+    commentRow: null,
+    detailFetched: true,
+    detailFailed: false,
+    comments: 30,
+    commentsTotal: 55
+  })
+
+  assert.equal(view.title, 'Comment not in this thread')
+  // 55 is GitHub's total; 30 is what the route returned. Saying "55 comments read"
+  // was a claim about a read that never happened.
+  assert.match(view.meta, /read 30 of 55 comments, this one is not among them/)
+  assert.doesNotMatch(view.meta, /55 comments read/)
+
+  const all = I.ghInlineCardView({ ...COMMENT, row: {}, commentRow: null, detailFetched: true, comments: 4, commentsTotal: 4 })
+
+  assert.match(all.meta, /read all 4 comments/)
+})
+
+test('a comment that WAS read leads with its own text and author', () => {
+  const view = I.ghInlineCardView({
+    ...COMMENT,
+    row: { title: 'Ship it' },
+    commentRow: { id: 1, body: 'first\nmore', author: 'alice', created_at: 1 },
+    commentBody: 'first',
+    commentAuthor: 'alice',
+    commentWhen: '2 days ago',
+    detailFetched: true,
+    comments: 1,
+    commentsTotal: 1
+  })
+
+  assert.equal(view.title, 'first')
+  assert.equal(view.meta, 'Open · comment by alice · 2 days ago')
+  assert.equal(view.tone, 'plain')
+})
+
+test('the card body and the meta line are decided in one function', () => {
+  // The call site must ask the table, not re-derive a title of its own: that is
+  // how the old title chain and meta chain drifted apart.
+  const card = source.slice(source.indexOf('function GhInlineCard'), source.indexOf('const GRAPH_COMMIT_LOCK_RE'))
+
+  assert.match(card, /const view = ghInlineCardView\(\{/, 'the card takes its words from the table')
+  assert.match(card, /const title = view\.title/)
+  assert.match(card, /const lines = view\.meta \? \[view\.meta\] : \[\]/)
+  assert.match(card, /view\.tone === 'error'/, 'the colour comes from the same answer')
 })
 
 test('the card identity is repository and number, lowercased', () => {

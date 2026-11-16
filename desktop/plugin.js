@@ -788,13 +788,17 @@ function movedLane(overrides, id, resolved) {
 // SESSION_LIST_LIMIT, so a list that reaches the cap says "newest 200 sessions"
 // rather than claiming that 200 is the whole history; a filter that hides rows
 // says how many it shows.
-function sessionCountLabel(total, shown) {
+// `capBasis` is the size of the list the cap applies to: the live rows, not the
+// merged live+archived board. An archived row is never a reason to say the
+// gateway capped its listing.
+function sessionCountLabel(total, shown, capBasis = total) {
   const all = Math.max(0, Number(total) || 0)
   const seen = Math.max(0, Math.min(Number(shown) || 0, all))
+  const basis = Math.max(0, Number(capBasis) || 0)
 
   if (all === 0) return ''
   if (seen !== all) return `${seen} of ${all} sessions`
-  if (all >= SESSION_LIST_LIMIT) return `newest ${all} sessions`
+  if (basis >= SESSION_LIST_LIMIT) return `newest ${all} sessions`
 
   return `${all} ${all === 1 ? 'session' : 'sessions'}`
 }
@@ -1145,9 +1149,9 @@ const $collapsed = atom(readCollapsed())
 
 // The archived filter is GLOBAL on purpose: one switch for the whole board, because
 // an archived session is absent from `session.list` on every surface at once. It
-// starts off (the board is about what is moving), and the count at the bottom of the
-// board is the only control, so nobody has to hunt a second checkbox with the same
-// meaning.
+// starts off (the board is about what is moving). Two controls carry the same atom
+// so nobody has to hunt: a count at the bottom of each view and a toolbar toggle
+// beside the other filters.
 function readShowArchived() {
   try {
     return Boolean(pluginCtx && pluginCtx.storage ? pluginCtx.storage.get(ARCHIVED_KEY, false) : false)
@@ -1692,13 +1696,20 @@ function useBoard() {
 // The Link to session menu needs the links only: the same query key serves it
 // from an open board's cache, and the board's seeding and polling effects are
 // not mounted a second time by a modal.
-function useBoardLinks() {
-  const query = useQuery({
+function useBoardLinksRead() {
+  return useQuery({
     queryFn: () => boardRest('/board'),
     queryKey: [QUERY_ROOT, 'board'],
     retry: false,
     staleTime: 8000
   })
+}
+
+// The links alone, for the callers that never render a failure. A caller that has
+// to WORD a loading or failed read takes the whole query from `useBoardLinksRead`:
+// an empty array is the same answer for a board with no links and a dead backend.
+function useBoardLinks() {
+  const query = useBoardLinksRead()
 
   return useMemo(() => (query.data && Array.isArray(query.data.links) ? query.data.links : []), [query.data])
 }
@@ -2448,13 +2459,17 @@ const S = {
   },
   archivedBarLabel: { fontWeight: 500, color: 'inherit' },
   // "If you release now it drops here", in words, while the lane is hovered.
+  // Inside the card area, so its own space is part of the body: mounting it above
+  // the body pushed the body down and fired a dragleave loop.
   kdropHint: {
     display: 'flex',
     alignItems: 'center',
     gap: 5,
     flex: 'none',
-    // Air above: the header's own border was sitting straight on top of it.
-    margin: '8px 10px 8px',
+    // The column owns the drag; the hint is paint. It must never become a target
+    // of its own, which is what made its strip a dead zone.
+    pointerEvents: 'none',
+    margin: '0 0 2px',
     padding: '6px 8px',
     borderRadius: 8,
     border: '1px dashed var(--ui-accent)',
@@ -5858,6 +5873,66 @@ function ghLinkedSessions(links, kind, number) {
   })
 }
 
+// pcc-session-links:begin
+// What the "Link to session" menu may say about one row.
+//
+// A board row written by an agent carries no title, so the menu used to print the
+// session id; and one row carried a `local-...` key that is not a stored session
+// at all, so it listed a session that cannot open. The label rule and the
+// visibility rule are here, pure, and the menu asks this module.
+const SESSION_LINK_SYNTHETIC_RE = /^local[-_:]/i
+const SESSION_LINK_HASH_RE = /^[0-9a-f]{7,40}$/i
+
+function sessionLinkId(link) {
+  return String((link && link.session_id) || '').trim()
+}
+
+// A title that is really the id (or a bare hash) is not a title.
+function sessionLinkTitle(value, id) {
+  const text = String(value || '').trim()
+
+  if (!text || text === id || SESSION_LINK_HASH_RE.test(text)) return ''
+  if (SESSION_LINK_SYNTHETIC_RE.test(text)) return ''
+
+  return text
+}
+
+// `link.title || the stored title || "Session from <age>"`. Never an id. The age
+// is the LINK row's own `created_at` (the board's only stamp on this shape): a
+// board row keeps no session activity, so this says when the row was made.
+function sessionLinkLabel(link, labels, now) {
+  const id = sessionLinkId(link)
+
+  if (!id) return ''
+  const titled = sessionLinkTitle(link && link.title, id) || sessionLinkTitle(labels && labels[id], id)
+
+  if (titled) return titled
+  const stamp = (link && (link.created_at || link.updated_at)) || ''
+  const age = stamp ? ageText(stamp, now) : ''
+
+  return age ? `Session from ${age}` : 'Session from an earlier board'
+}
+
+// The rows worth drawing: one per id, no synthetic key, and once the labels read
+// answered, only ids that read knows as stored sessions. Before it answers, a
+// `local-` key is still hidden: that shape is never a stored session.
+function sessionLinkRows(links, labels, labelsKnown) {
+  const out = []
+  const seen = new Set()
+
+  for (const link of Array.isArray(links) ? links : []) {
+    const id = sessionLinkId(link)
+
+    if (!id || seen.has(id) || SESSION_LINK_SYNTHETIC_RE.test(id)) continue
+    if (labelsKnown && !(labels && Object.prototype.hasOwnProperty.call(labels, id))) continue
+    seen.add(id)
+    out.push(link)
+  }
+
+  return out
+}
+// pcc-session-links:end
+
 // The route's `kind` names the object a reaction lands on. A comment id is never
 // the thread body: it is an issue comment, or a review comment when the caller
 // already knows it is one. No comment id means the body itself.
@@ -5994,6 +6069,21 @@ function GhLinkSessionMenu({ detail, folder, kind, number, owner, projectId, rep
   const lanes = useValue($lanes)
   const statuses = useValue($statuses)
   const matched = useMemo(() => ghLinkedSessions(links, kind, number), [links, kind, number])
+  // The ids the menu may name. `local-...` keys are never stored sessions, so
+  // they are hidden before the read; the read then hides every id it cannot find.
+  const candidates = useMemo(() => sessionLinkRows(matched, {}, false), [matched])
+  const labelIds = useMemo(() => candidates.map(link => sessionLinkId(link)).slice(0, 60), [candidates])
+  const labelsQuery = useQuery({
+    enabled: labelIds.length > 0,
+    queryFn: () => boardRest(`/sessions/labels?ids=${encodeURIComponent(labelIds.join(','))}`),
+    queryKey: [QUERY_ROOT, 'sessions', 'labels', labelIds.join(',')],
+    retry: false,
+    staleTime: 60000
+  })
+  const labels =
+    labelsQuery.data && labelsQuery.data.ok === true && labelsQuery.data.labels ? labelsQuery.data.labels : {}
+  const labelsKnown = Boolean(labelsQuery.isFetched && labelsQuery.data && labelsQuery.data.ok === true)
+  const rows = sessionLinkRows(candidates, labels, labelsKnown)
   const text = useMemo(
     () => ghCommentDraftText({ author: detail && detail.author, body: detail && detail.body, number, owner, repo }),
     [detail, number, owner, repo]
@@ -6050,8 +6140,8 @@ function GhLinkSessionMenu({ detail, folder, kind, number, owner, projectId, rep
         align: 'end',
         children: [
           jsx('div', { style: S.ghLinkGroup, children: 'Linked sessions' }),
-          matched.length > 0
-            ? matched.map(link => {
+          rows.length > 0
+            ? rows.map(link => {
                 const lane = laneFor(link)
 
                 return jsx(DropdownMenuItem, {
@@ -6062,7 +6152,7 @@ function GhLinkSessionMenu({ detail, folder, kind, number, owner, projectId, rep
                       jsxs('span', {
                         style: S.ghLinkText,
                         children: [
-                          jsx('span', { style: S.ghLinkTitle, children: link.title || link.session_id }),
+                          jsx('span', { style: S.ghLinkTitle, children: sessionLinkLabel(link, labels, Date.now()) }),
                           lane ? jsx(LaneBadge, { lane, lanes }) : null
                         ]
                       }),
@@ -6073,9 +6163,7 @@ function GhLinkSessionMenu({ detail, folder, kind, number, owner, projectId, rep
               })
             : jsx('div', {
                 style: S.ghLinkEmpty,
-                children: kind === 'pr'
-                  ? 'No session is linked to this pull request yet.'
-                  : 'No session is linked to this issue yet.'
+                children: 'No linked sessions yet'
               }),
           jsx(Separator, {}),
           jsx('div', { style: S.ghLinkGroup, children: 'Start one' }),
@@ -6603,9 +6691,10 @@ function ghInlineAnchor(url) {
 //
 // `url` wins when both are given: a URL names the repository itself, so it can
 // never be drawn as this project's #12 by accident. A comment permalink
-// (`#issuecomment-…`, `#discussion_r…`) collapses to the item that holds it:
-// this cut draws issues and pull requests, and a card that claimed to be a
-// comment while opening the whole thread would promise something it does not do.
+// (`#issuecomment-…`, `#discussion_r…`, `#pullrequestreview-…`) names the COMMENT
+// the card points at: the issue anchors ride on `ref.comment` and the card lands
+// its modal on that comment. A review anchor still degrades to the PR, because the
+// thread read carries issue comments, not review objects.
 function ghInlineRef(attrs) {
   const raw = attrs && typeof attrs === 'object' ? attrs : {}
   const url = String(raw.url || '').trim()
@@ -6744,6 +6833,127 @@ function ghInlineRepoText(payload) {
 
   return String(payload.error || 'could not read this folder')
 }
+
+// How many comments a "not in this thread" sentence actually read.
+//
+// `comments_count` is GitHub's total for the item, not the number this card read
+// (the route returns at most 30 objects), so saying "55 comments read" when 30
+// were read was a lie about the read. Compare the two and say "of".
+function ghInlineCommentsRead(read, total) {
+  const seen = Math.max(0, Number(read) || 0)
+  const all = Math.max(0, Number(total) || 0)
+
+  if (all <= 0) return seen > 0 ? `read ${seen} comments, this one is not among them` : 'no comments read'
+  if (seen < all) return `read ${seen} of ${all} comments, this one is not among them`
+
+  return `read all ${all} ${all === 1 ? 'comment' : 'comments'}, this one is not among them`
+}
+
+// Every word an inline card says, decided once: `{title, meta, tone}`.
+//
+// The card used to choose its title in one branch and its meta line in another,
+// so a comment whose thread read failed said "Comment not in this thread" while
+// the meta line said nothing, and a read that never ran (another repository, no
+// folder, an unreadable repository, a failed refs read, a missing number) said
+// "Reading the thread…" forever. This table tells the states apart in ONE place:
+// disabled carries its reason, loading says it is loading, a failed read carries
+// the backend's sentence, and "not in this thread" is said only after a read
+// that answered. `tone` is 'error' when a read failed, 'muted' for a true but
+// quiet fact, and 'plain' otherwise. Pure: no JSX, no reads, no clock.
+function ghInlineCardView(input) {
+  const state = input || {}
+  const meta = values => values.map(value => String(value || '').trim()).filter(Boolean).join(' · ')
+  const ownerRepo = [state.owner, state.repo].filter(Boolean).join('/')
+  const label = String(state.lookLabel || '').trim()
+  const row = state.row || null
+  const isComment = Boolean(state.isComment)
+
+  if (row) {
+    if (!isComment) {
+      return {
+        title: String(state.rowTitle || '').trim() || String(state.kindWord || ''),
+        meta: meta([label, ownerRepo, state.author, state.rowWhen]),
+        tone: 'plain'
+      }
+    }
+    if (state.reviewAnchor) {
+      return {
+        title: 'Review comment',
+        meta: meta([label, 'review comments are not in the thread read', state.commentWhen || state.rowWhen]),
+        tone: 'muted'
+      }
+    }
+    if (state.commentBody) {
+      return {
+        title: state.commentBody,
+        meta: meta([label, state.commentAuthor ? `comment by ${state.commentAuthor}` : 'comment', state.commentWhen]),
+        tone: 'plain'
+      }
+    }
+    if (state.commentRow) {
+      return { title: 'Empty comment', meta: meta([label, 'comment', state.commentWhen]), tone: 'muted' }
+    }
+    // The thread read has not settled. It is enabled whenever a row exists, so
+    // this is genuinely "reading", never a read that will never run.
+    if (!state.detailFetched) {
+      return { title: 'Reading the thread…', meta: meta([label, 'Reading the thread…']), tone: 'muted' }
+    }
+    if (state.detailFailed) {
+      return {
+        title: 'Could not read the thread',
+        meta: meta([label, state.detailError || 'GitHub did not answer this read.']),
+        tone: 'error'
+      }
+    }
+
+    return {
+      title: 'Comment not in this thread',
+      meta: meta([label, ghInlineCommentsRead(state.comments, state.commentsTotal)]),
+      tone: 'muted'
+    }
+  }
+
+  // No row. Name the ONE reason the read did not answer, in the order the card
+  // resolves it, so the title and the meta line cannot disagree.
+  let reason = ''
+  let tone = 'muted'
+
+  if (!state.folder) {
+    if (state.projectState === 'loading') reason = "Reading this chat's project…"
+    else if (state.projectState === 'failed') {
+      reason = "could not read this chat's project"
+      tone = 'error'
+    } else reason = 'this chat has no project folder'
+  } else if (state.repoReading) reason = 'Reading GitHub…'
+  else if (state.repoError) {
+    reason = 'could not read this folder'
+    tone = 'error'
+  } else if (!state.repo) {
+    reason = String(state.repoText || 'could not read this folder')
+    tone = 'error'
+  } else if (!state.sameRepo) reason = 'another repository'
+  else if (state.loading || state.projectState === 'loading') reason = 'Reading GitHub…'
+  else if (state.failure) {
+    reason = String(state.failure)
+    tone = 'error'
+  } else if (state.missing) reason = 'no such number in this repository'
+
+  const reading = reason === 'Reading GitHub…' || reason === "Reading this chat's project…"
+
+  if (isComment) {
+    return {
+      title: tone === 'error' ? 'Could not read this reference' : reading ? 'Reading GitHub…' : 'Comment',
+      meta: meta([ownerRepo, reason]),
+      tone
+    }
+  }
+
+  return {
+    title: tone === 'error' ? 'Could not read this reference' : reading ? 'Loading…' : state.missing ? 'No such reference' : String(state.kindWord || ''),
+    meta: meta([ownerRepo, reason]),
+    tone
+  }
+}
 // pcc-inline:end
 
 function ghOpenExternal(url) {
@@ -6775,10 +6985,35 @@ function paneAtom(name) {
 }
 
 // The project a chat's cards read from: the board's link row names it, else the
+// tree's `sessionIds` claim, else the folder the app is in. Both callers (an
+// inline card and the titlebar click) resolve it HERE, so one of them can never
+// call a failed read "no project" while the other says the read is broken.
+// Pure: the caller passes what it has and says which read answered.
+function sessionProjectChoice({ sessionId, links, tree, cwd }) {
+  const projects = (tree && Array.isArray(tree.projects) ? tree.projects : []).filter(
+    project => project && project.isNoProject !== true
+  )
+  const linked = linkProjectForSession(links, sessionId)
+
+  if (linked) return { projectId: linked, projects }
+
+  const claimed = projects.find(project => (project.sessionIds || []).includes(sessionId))
+
+  if (claimed && claimed.id) return { projectId: String(claimed.id), projects }
+  // The cwd belongs to the FOCUSED pane, so a split view must never borrow the
+  // other pane's repository. A caller without a cwd simply gets no fallback.
+  const byPath = cwd ? projectForPath(projectFoldersOf(projects), cwd) : ''
+
+  return { projectId: byPath || '', projects }
+}
+
+// The project a chat's cards read from: the board's link row names it, else the
 // tree's `sessionIds` claim. Both reads are already on the wire under the query
 // keys the board and the project page use, so a card costs no request of its own.
+// `state` is the answer to "why is there no folder": 'loading' and 'failed' are
+// different sentences from a chat that really has no project.
 function useInlineCardProject(sessionId) {
-  const links = useBoardLinks()
+  const boardQuery = useBoardLinksRead()
   const tree = useQuery({
     queryFn: () => host.request('projects.tree', { preview_limit: TREE_PREVIEW_LIMIT, ...profileParam() }),
     queryKey: [QUERY_ROOT, 'tree'],
@@ -6790,28 +7025,28 @@ function useInlineCardProject(sessionId) {
   // "no project folder" answer until some unrelated query happened to update.
   const paneSession = useValue(paneAtom('focusedStoredSessionId'))
   const paneCwd = useValue(paneAtom('cwd'))
-
-  // Deliberately NOT memoized: the scan is a find over the project list, and the
-  // pane values above arrive as render inputs.
-  const list = tree.data && Array.isArray(tree.data.projects) ? tree.data.projects : []
+  const links = boardQuery.data && Array.isArray(boardQuery.data.links) ? boardQuery.data.links : []
   // The Home bucket claims every unowned session; it is not a project.
-  const projects = list.filter(project => project && project.isNoProject !== true)
-  const linked = linkProjectForSession(links, sessionId)
-  const claimed =
-    linked || (projects.find(project => (project.sessionIds || []).includes(sessionId)) || {}).id || ''
-  const named = claimed ? projects.find(project => project.id === claimed) || null : null
-  // A chat with no link row yet still sits in a folder, and the project that owns
-  // that folder answers. The cwd belongs to the FOCUSED pane, so it is only a
-  // fallback for this pane's own chat: a card in a split view must never borrow
-  // the other pane's repository.
   const ownCwd =
     !sessionId || String(paneSession || '').trim() === sessionId ? String(paneCwd || '').trim() : ''
-  const byPath = !named && ownCwd ? projectForPath(projectFoldersOf(projects), ownCwd) : ''
-  const project = named || (byPath ? projects.find(node => node.id === byPath) || null : null)
+  const choice = sessionProjectChoice({ sessionId, links, tree: tree.data, cwd: ownCwd })
+  const project = choice.projectId
+    ? choice.projects.find(node => node.id === choice.projectId) || null
+    : null
+  const boardFailed = Boolean(boardQuery.isFetched && (!boardQuery.data || boardQuery.data.ok === false))
+  const treeFailed = Boolean(tree.isFetched && (!tree.data || tree.data.ok === false))
+  const state = choice.projectId
+    ? 'ready'
+    : boardQuery.isLoading || tree.isLoading
+      ? 'loading'
+      : boardFailed || treeFailed
+        ? 'failed'
+        : 'ready'
 
   return {
     folder: project ? primaryPath(project) : '',
-    projectId: project && project.id ? String(project.id) : ''
+    projectId: choice.projectId,
+    state
   }
 }
 
@@ -6895,57 +7130,52 @@ function GhInlineCard({ attrs, sessionId, source }) {
   const loading = sameRepo && !refsQuery.isFetched
   const look = ghStatusLook(kind, row || {})
   const when = row && row.updated_at ? ageText(row.updated_at) : ''
-  const lines = []
-  // A comment card says what the comment says, not what the thread says: the
-  // excerpt is the signal, the state and the author are the context. Its three
-  // honest failures are named below rather than drawn as an empty body.
   const reviewAnchor = Boolean(anchor && anchor.kind === 'review')
-  const commentLoading = isComment && !detail && !detailQuery.isFetched
   const commentBody = commentRow ? ghInlineExcerpt(commentRow.body) : ''
   const commentAuthor = commentRow && commentRow.author ? String(commentRow.author) : ''
   const commentWhen = commentRow && commentRow.created_at ? ageText(commentRow.created_at) : ''
-  const commentsRead = detail && Number.isFinite(Number(detail.comments_count)) ? Number(detail.comments_count) : 0
-
-  if (row) {
-    if (isComment) {
-      lines.push(look.label)
-      if (reviewAnchor) lines.push('review comments are not in the thread read')
-      else if (commentBody && commentAuthor) lines.push(`comment by ${commentAuthor}`)
-      else if (commentRow) lines.push('comment')
-      else if (commentLoading || !detailQuery.isFetched) lines.push('Reading the thread…')
-      else if (commentRow === null && detail) {
-        lines.push(commentsRead > 0 ? `${commentsRead} comments read, this one is not among them` : 'no comments read')
-      }
-      if (commentWhen) lines.push(commentWhen)
-      else if (row.updated_at) lines.push(ageText(row.updated_at))
-    } else {
-      lines.push(look.label, `${ref.owner}/${ref.repo}`)
-      if (row.author) lines.push(String(row.author))
-      if (when) lines.push(when)
-    }
-  } else {
-    lines.push(`${ref.owner}/${ref.repo}`)
-    if (!folder) lines.push('this chat has no project folder')
-    else if (!repoQuery.isFetched) lines.push('Reading GitHub…')
-    else if (repoQuery.isError) lines.push('could not read this folder')
-    else if (!repo) lines.push(ghInlineRepoText(repoQuery.data))
-    else if (!sameRepo) lines.push('another repository')
-    else if (loading) lines.push('Reading GitHub…')
-    else if (failure) lines.push(failure)
-    else if (missing) lines.push('no such number in this repository')
-  }
-
-  const title = isComment
-    ? reviewAnchor
-      ? 'Review comment'
-      : commentBody || (commentRow ? 'Empty comment' : commentLoading ? 'Reading the thread…' : 'Comment not in this thread')
-    : row && row.title
-      ? String(row.title)
-      : loading
-        ? 'Loading…'
-        : missing
-          ? 'No such reference'
-          : ghKindWord(kind)
+  const comments = detail && Array.isArray(detail.comments) ? detail.comments.length : 0
+  const commentsTotal = detail && Number.isFinite(Number(detail.comments_count)) ? Number(detail.comments_count) : 0
+  const detailFailed = detailQuery.isFetched && !detail
+  const detailError =
+    detailQuery.data && detailQuery.data.ok === false
+      ? String(detailQuery.data.error || 'GitHub did not answer this read.')
+      : String((detailQuery.error && (detailQuery.error.message || detailQuery.error.error)) || 'GitHub did not answer this read.')
+  // ONE table decides the title, the meta line and the colour: every lie this
+  // card told (failed reads called "not in this thread", reads that never ran
+  // called "reading") lived in the two branch chains this replaces.
+  const view = ghInlineCardView({
+    author: row && row.author,
+    commentAuthor,
+    commentBody,
+    commentRow,
+    commentWhen,
+    comments,
+    commentsTotal,
+    detailFailed,
+    detailError,
+    detailFetched: detailQuery.isFetched,
+    failure,
+    folder,
+    isComment,
+    kindWord: ghKindWord(kind),
+    loading,
+    lookLabel: look.label,
+    missing,
+    owner: ref.owner,
+    projectState: project.state,
+    repo,
+    repoError: repoQuery.isError,
+    repoReading: !repoQuery.isFetched,
+    repoText: ghInlineRepoText(repoQuery.data),
+    reviewAnchor,
+    row,
+    rowTitle: row && row.title ? String(row.title) : '',
+    rowWhen: when,
+    sameRepo
+  })
+  const title = view.title
+  const lines = view.meta ? [view.meta] : []
 
   return jsxs('span', {
     style: S.ghInlineRoot,
@@ -6978,7 +7208,7 @@ function GhInlineCard({ attrs, sessionId, source }) {
                 ]
               }),
               jsx('span', {
-                style: { ...S.ghInlineMeta, color: failure ? 'var(--ui-red)' : 'var(--ui-text-quaternary)' },
+                style: { ...S.ghInlineMeta, color: view.tone === 'error' ? 'var(--ui-red)' : 'var(--ui-text-quaternary)' },
                 children: lines.filter(Boolean).join(' · ')
               })
             ]
@@ -10356,27 +10586,32 @@ function ProjectsPage() {
   const showArchived = useValue($showArchived)
   const archivedState = useArchivedSessions()
   const archivedFolders = useMemo(() => projectFoldersOf(projects), [projects])
-  const archivedByProject = useMemo(() => {
-    const map = new Map()
+  // Every id the live tree already shows. An archived row that is also live is a
+  // duplicate, not a second card: one id, one card, one React key.
+  const liveSessionIds = useMemo(() => {
+    const set = new Set()
 
-    if (!showArchived) return map
-    for (const row of archivedState.rows) {
-      if (!row || !row.id) continue
-      const link = linkBySession.get(row.id) || null
-      const projectId =
-        String((link && link.project_id) || '') ||
-        (row.cwd ? projectForPath(archivedFolders, row.cwd) : '')
+    for (const project of projects) for (const session of recentSessions(project)) if (session && session.id) set.add(String(session.id))
 
-      if (!projectId) continue
-      const marked = { ...row, archived: true }
-      const list = map.get(projectId)
+    return set
+  }, [projects])
+  // A row whose project cannot be named is NOT dropped silently: it is counted
+  // and the footer says how many the page could not place, so "Showing N of M"
+  // never reads as all of them.
+  const archivedPlacementState = useMemo(
+    () => archivedPlacement(showArchived ? archivedState.rows : [], linkBySession, archivedFolders, liveSessionIds),
+    [showArchived, archivedState.rows, linkBySession, archivedFolders, liveSessionIds]
+  )
+  const archivedByProject = archivedPlacementState.byProject
+  // Rows actually merged into a column this page is rendering. A project the
+  // search hid draws no archived row, so the footer must not count it as shown.
+  const archivedShown = useMemo(() => {
+    let shown = 0
 
-      if (list) list.push(marked)
-      else map.set(projectId, [marked])
-    }
+    for (const project of visible) shown += (archivedByProject.get(project.id) || []).length
 
-    return map
-  }, [showArchived, archivedState.rows, linkBySession, archivedFolders])
+    return shown
+  }, [visible, archivedByProject])
   // The columns and the "N sessions" line read the SAME list, so a visible archived
   // row can never be missing from the count that describes the board.
   const boardVisible = useMemo(() => {
@@ -10518,7 +10753,13 @@ function ProjectsPage() {
         ]
       }),
       board,
-      jsx(ArchivedFooter, { archived: archivedState, on: showArchived, onToggle: setArchivedFilter }),
+      jsx(ArchivedFooter, {
+        archived: archivedState,
+        on: showArchived,
+        onToggle: setArchivedFilter,
+        shown: archivedShown,
+        unplaced: archivedPlacementState.unplaced
+      }),
       jsx(LiveStrip, {
         items: live.items,
         laneFor: laneForSession,
@@ -11458,23 +11699,35 @@ function KanbanColumn({ cards, collapsed, count, dropLane, dragId, dropped, lane
     })
   }
 
+  // The WHOLE column is the drop target: header, the space the hint occupies and
+  // the card area. Handlers on the body alone left the hint's own strip a dead
+  // zone (a release there fired no drop and the card snapped back), and mounting
+  // the hint between the header and the body pushed the body down far enough to
+  // fire dragleave, which cleared the lane and unmounted the hint in a loop.
   return jsxs('div', {
     className: 'pcc-kcol',
     'data-drop': over ? 'true' : 'false',
+    onDragLeave: event => {
+      if (!event.currentTarget.contains(event.relatedTarget)) onDragOver('')
+    },
+    onDragOver: event => {
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      if (!over) onDragOver(lane.id)
+    },
+    onDrop: event => {
+      event.preventDefault()
+      onDrop(lane.id)
+    },
     style: S.kcol,
     children: [
       jsx('div', {
         style: S.colHeader,
         children: jsxs('div', {
           style: { ...S.row, cursor: 'pointer' },
-          // The header is the collapse control, and it stays a drop target, so a
-          // lane you collapsed is still a place you can put a card.
+          // The header is the collapse control. Its drop is the column's drop:
+          // the outer element handles drag and drop for every part of the lane.
           onClick: toggle,
-          onDragOver: event => event.preventDefault(),
-          onDrop: event => {
-            event.preventDefault()
-            onDrop(lane.id)
-          },
           role: 'button',
           tabIndex: 0,
           'aria-expanded': 'true',
@@ -11508,54 +11761,46 @@ function KanbanColumn({ cards, collapsed, count, dropLane, dragId, dropped, lane
         })
       }),
       // "Release now and it lands HERE", in words. The tinted column alone was too
-      // quiet to answer the question a person asks mid-drag, and the drag leaves the
-      // header behind as soon as the cursor moves into the card area.
-      over
-        ? jsx(
-            'div',
-            {
-              'aria-hidden': 'true',
-              className: 'pcc-kdrop-hint',
-              style: S.kdropHint,
-              children: [jsx(Codicon, { name: 'arrow-down', size: '0.6875rem' }), `Release to drop in ${lane.label}`]
-            },
-            'drop-hint'
-          )
-        : null,
+      // quiet to answer the question a person asks mid-drag. It lives INSIDE the
+      // card area (absolute would work too): the body's own box does not move, so
+      // showing it can never fire a dragleave, and the column above owns the drop
+      // so releasing on the hint lands the card in this lane.
       jsxs('div', {
-        onDragLeave: event => {
-          if (!event.currentTarget.contains(event.relatedTarget)) onDragOver('')
-        },
-        onDragOver: event => {
-          event.preventDefault()
-          event.dataTransfer.dropEffect = 'move'
-          if (!over) onDragOver(lane.id)
-        },
-        onDrop: event => {
-          event.preventDefault()
-          onDrop(lane.id)
-        },
         style: S.kcolBody,
-        children: cards.length
-          ? cards.map(card =>
-              jsx(
-                KanbanCard,
+        children: [
+          over
+            ? jsx(
+                'div',
                 {
-                  card,
-                  dragId,
-                  dropped,
-                  lanes,
-                  onDragEnd,
-                  onDragStart,
-                  onMove,
-                  onOpenProject,
-                  onOpenSession,
-                  state: states.get(card.sessionId)
+                  'aria-hidden': 'true',
+                  className: 'pcc-kdrop-hint',
+                  style: S.kdropHint,
+                  children: [jsx(Codicon, { name: 'arrow-down', size: '0.6875rem' }), `Release to drop in ${lane.label}`]
                 },
-                card.id
+                'drop-hint'
               )
-            )
-          : jsx('div', { className: 'pcc-kempty', children: 'No sessions' })
+            : null,
+          ...(cards.length
+            ? cards.map(card =>
+                jsx(
+                  KanbanCard,
+                  {
+                    card,
+                    dragId,
+                    dropped,
+                    lanes,
+                    onDragEnd,
+                    onDragStart,
+                    onMove,
+                    onOpenProject,
+                    onOpenSession,
+                    state: states.get(card.sessionId)
+                  },
+                  card.id
+                )
+              )
+            : [jsx('div', { className: 'pcc-kempty', children: 'No sessions' }, 'empty')])
+        ]
       })
     ]
   })
@@ -11707,24 +11952,154 @@ function KanbanViews({ byLane, collapsed, counts, direction, dragCard, dropLane,
 // inside the gateway, so this is the plugin's own route against the same state
 // database. One read for the whole board, riding a 60 s interval: archiving is rare,
 // and the route scans the store.
+//
+// pcc-archived:begin
+// The pure half of the archived footnote, sliced out and run in a vm: a failed read
+// is not zero archived sessions, a capped read is not the whole store, and a
+// Projects page that cannot place a row must say how many it could not place
+// instead of printing a total it never showed.
+function archivedReason(payload, error) {
+  const message = String(
+    (payload && (payload.error || payload.message)) ||
+      (error && (error.message || error.error)) ||
+      'the archived read did not answer.'
+  ).trim()
+
+  return message.replace(/\.+$/, '')
+}
+
+function archivedRead(payload, fetched, error) {
+  const ok = Boolean(payload && payload.ok === true)
+
+  return {
+    failed: Boolean(fetched && !ok),
+    rows: ok && Array.isArray(payload.sessions) ? payload.sessions : [],
+    total: ok ? Number(payload.total) || 0 : 0,
+    reason: ok ? '' : archivedReason(payload, error)
+  }
+}
+
+// The button's own state: disabled while the read is broken, because turning on a
+// filter whose source failed shows an empty board and blames the data.
+function archivedToggleView({ failed, total, on }) {
+  const count = Number(total) || 0
+
+  return {
+    disabled: Boolean(failed),
+    title: failed
+      ? 'Archived sessions could not be read. Use Retry under the board.'
+      : on
+        ? 'Hide archived sessions'
+        : count > 0
+          ? `Show ${count.toLocaleString()} archived ${count === 1 ? 'session' : 'sessions'}`
+          : 'No archived sessions to show'
+  }
+}
+
+// The footer's words. `unplaced` is only passed by Projects, the one view that can
+// drop a row it cannot name a project for: then the sentence says how many it
+// still did not show, so "Showing N of M" can never read as "all of them".
+// `reason` is the backend's sentence, so a failure names its cause and the label
+// stays the retry it already is.
+function archivedFooterModel({ failed, reason, on, shown, total, unplaced }) {
+  const read = Math.max(0, Number(total) || 0)
+  const visible = Math.max(0, Math.min(Number(shown) || 0, read))
+  const dropped = unplaced == null ? null : Math.max(0, Number(unplaced) || 0)
+  const plural = read === 1 ? 'session' : 'sessions'
+
+  if (failed) {
+    return {
+      text: `Archived sessions could not be read: ${reason || 'the read did not answer'}.`,
+      label: 'Retry',
+      title: 'Archived sessions could not be read. Activate to try again.'
+    }
+  }
+
+  if (!on) {
+    return {
+      text: `${read.toLocaleString()} archived ${plural}`,
+      label: 'Show',
+      title: 'Archived sessions are hidden from the board. Activate to show them.'
+    }
+  }
+
+  let text = visible < read ? `Showing ${visible.toLocaleString()} of ${read.toLocaleString()} archived ${plural}` : `Showing ${read.toLocaleString()} archived ${plural}`
+
+  if (dropped) {
+    text += `; ${dropped.toLocaleString()} ${dropped === 1 ? 'belongs' : 'belong'} to no project (see Status).`
+  }
+
+  return { text, label: 'Hide', title: 'Hide archived sessions from the board' }
+}
+
+// Which project each archived row lands in, and how many cannot land anywhere.
+// Dedupe by id is part of the contract: a row present in the live list must not
+// render twice (duplicate cards, duplicate React keys), and a duplicate inside
+// the archived read itself is counted as a duplicate, never as "no project".
+function archivedPlacement(rows, linkBySession, folders, liveIds) {
+  const byProject = new Map()
+  const seen = new Set()
+  const live = liveIds instanceof Set ? liveIds : new Set()
+  let unplaced = 0
+  let duplicates = 0
+
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || !row.id) continue
+    const id = String(row.id)
+
+    if (seen.has(id) || live.has(id)) {
+      duplicates += 1
+
+      continue
+    }
+    seen.add(id)
+    const link = linkBySession instanceof Map ? linkBySession.get(id) || null : null
+    const projectId =
+      String((link && link.project_id) || '') ||
+      (row.cwd ? projectForPath(folders, row.cwd) : '')
+
+    if (!projectId) {
+      unplaced += 1
+
+      continue
+    }
+    const marked = { ...row, archived: true }
+    const list = byProject.get(projectId)
+
+    if (list) list.push(marked)
+    else byProject.set(projectId, [marked])
+  }
+
+  return { byProject, unplaced, duplicates }
+}
+
+// Live and archived cards, one card per id. The live row wins: it is the row the
+// gateway currently lists, and a second card for it would take the same key.
+function mergeSessionCards(live, archived) {
+  const seen = new Set()
+
+  for (const card of Array.isArray(live) ? live : []) if (card && card.id) seen.add(String(card.id))
+  const extra = (Array.isArray(archived) ? archived : []).filter(
+    card => card && card.id && !seen.has(String(card.id))
+  )
+
+  return [...(Array.isArray(live) ? live : []), ...extra]
+}
+// pcc-archived:end
+
 function useArchivedSessions() {
   const query = useQuery({
-    queryFn: () => boardRest(`/sessions/archived?limit=${ARCHIVED_LIMIT}`).catch(() => null),
+    // No `.catch(() => null)`: that threw the backend's sentence away, and the
+    // footer can only name the cause a failure carried.
+    queryFn: () => boardRest(`/sessions/archived?limit=${ARCHIVED_LIMIT}`),
     queryKey: [QUERY_ROOT, 'sessions', 'archived'],
     refetchInterval: 60000,
     retry: false,
     staleTime: 30000
   })
-  const payload = query.data && query.data.ok === true ? query.data : null
+  const state = archivedRead(query.data, query.isFetched, query.error)
 
-  return {
-    query,
-    // A failed read is NOT zero archived sessions: the footer says it could not
-    // read them, because a confident 0 would read as "nothing is hidden".
-    failed: Boolean(query.isFetched && !payload),
-    rows: payload && Array.isArray(payload.sessions) ? payload.sessions : [],
-    total: payload ? Number(payload.total) || 0 : 0
-  }
+  return { query, ...state }
 }
 
 // The reads and the card shape every session view shares: the tree (labels and
@@ -11843,9 +12218,23 @@ function useSessionCards(lanes) {
     refsByProject,
     statuses
   ])
-  const allCards = useMemo(() => (archivedCards.length ? [...cards, ...archivedCards] : cards), [cards, archivedCards])
+  const allCards = useMemo(() => (archivedCards.length ? mergeSessionCards(cards, archivedCards) : cards), [cards, archivedCards])
 
-  return { archived, boardState, cards: allCards, live, projectById, projects, sessionsQuery, showArchived, tree }
+  // The live list's own size, kept apart from the merged one: the count label's
+  // "newest N" is a statement about the gateway's cap, and an archived row is a
+  // row the gateway did not list.
+  return {
+    archived,
+    boardState,
+    cards: allCards,
+    live,
+    liveCount: cards.length,
+    projectById,
+    projects,
+    sessionsQuery,
+    showArchived,
+    tree
+  }
 }
 
 // The toolbar door to the same switch the footer carries. Two controls, one atom: a
@@ -11853,22 +12242,15 @@ function useSessionCards(lanes) {
 // other filters is where a hand goes looking for it. Disabled while the read is broken,
 // with the sentence that says where to fix it.
 function ArchivedToggle({ archived, on, onToggle }) {
-  const count = archived.failed ? 0 : archived.total
-  const title = archived.failed
-    ? 'Archived sessions could not be read. Use Retry under the board.'
-    : on
-      ? 'Hide archived sessions'
-      : count > 0
-        ? `Show ${count.toLocaleString()} archived ${count === 1 ? 'session' : 'sessions'}`
-        : 'No archived sessions to show'
+  const view = archivedToggleView({ failed: archived.failed, total: archived.total, on })
 
   return jsx(Tip, {
-    label: title,
+    label: view.title,
     children: jsxs(Button, {
       'aria-pressed': on,
-      disabled: archived.failed,
+      disabled: view.disabled,
       onClick: () => {
-        if (archived.failed) return
+        if (view.disabled) return
         onToggle(!on)
       },
       size: 'sm',
@@ -11880,21 +12262,22 @@ function ArchivedToggle({ archived, on, onToggle }) {
 
 // The board's one control for archived sessions, and the reason the board looked
 // emptier than the session list: the gateway's `session.list` never returns an
-// archived row, so nothing without this could even mention them.
-function ArchivedFooter({ archived, on, onToggle }) {
+// archived row, so nothing without this could even mention them. `shown` and
+// `unplaced` are the Projects view's: it can place fewer rows than it read, and
+// the sentence has to say so instead of reporting the read as what it drew.
+function ArchivedFooter({ archived, on, onToggle, shown, unplaced }) {
   const total = archived.total
-  const shown = archived.rows.length
+  const visible = shown == null ? archived.rows.length : shown
   // Nothing hidden and nothing shown: no footnote to print.
   if (!archived.failed && total === 0 && !on) return null
-  const plural = total === 1 ? 'session' : 'sessions'
-  const text = archived.failed
-    ? 'Archived sessions could not be read'
-    : on
-      ? shown < total
-        ? `Showing the newest ${shown.toLocaleString()} of ${total.toLocaleString()} archived ${plural}`
-        : `Showing ${total.toLocaleString()} archived ${plural}`
-      : `${total.toLocaleString()} archived ${plural}`
-  const label = archived.failed ? 'Retry' : on ? 'Hide' : 'Show'
+  const model = archivedFooterModel({
+    failed: archived.failed,
+    reason: archived.reason,
+    on,
+    shown: visible,
+    total,
+    unplaced
+  })
 
   return jsxs('button', {
     'aria-pressed': on,
@@ -11909,16 +12292,12 @@ function ArchivedFooter({ archived, on, onToggle }) {
       onToggle(!on)
     },
     style: on || archived.failed ? { ...S.archivedBar, ...S.archivedBarOn } : S.archivedBar,
-    title: archived.failed
-      ? 'Archived sessions could not be read. Activate to try again.'
-      : on
-        ? 'Hide archived sessions from the board'
-        : 'Archived sessions are hidden from the board. Activate to show them.',
+    title: model.title,
     type: 'button',
     children: [
       jsx(Codicon, { name: archived.failed ? 'warning' : 'archive', size: '0.75rem' }),
-      jsx('span', { children: text }),
-      jsx('span', { style: S.archivedBarLabel, children: label })
+      jsx('span', { children: model.text }),
+      jsx('span', { style: S.archivedBarLabel, children: model.label })
     ]
   })
 }
@@ -11949,7 +12328,7 @@ function SessionsKanbanPage() {
   const laneState = useLaneTable()
   const ordered = useMemo(() => laneTableOrDefaults(laneState.rows), [laneState.rows])
   const collapsedLanes = useValue($collapsed)
-  const { archived, boardState, cards, live, projects, sessionsQuery, showArchived } = useSessionCards(ordered)
+  const { archived, boardState, cards, live, liveCount, projects, sessionsQuery, showArchived } = useSessionCards(ordered)
 
   // A lane deleted while this tab was open leaves cards pointing at it; the
   // filter list is placed on the live table, so those cards surface in the first
@@ -12001,7 +12380,10 @@ function SessionsKanbanPage() {
     setDragCard(null)
     setDropLane('')
     dropCard(card, laneId)
-    if (card && card.id) setDroppedId(String(card.id))
+    // The settle animation is for a card that MOVED. A refused move (no project
+    // id to name) or a drop on the lane it already sat in changes nothing, and
+    // animating it reads as if the board did something it did not do.
+    if (card && card.id && card.projectId && card.lane !== laneId) setDroppedId(String(card.id))
   }
 
   const refresh = () => {
@@ -12012,7 +12394,7 @@ function SessionsKanbanPage() {
 
   const total = cards.length
   const shown = filtered.length
-  const countLabel = sessionCountLabel(total, shown)
+  const countLabel = sessionCountLabel(total, shown, liveCount)
   const projectOptions = [
     { value: '', label: 'All projects' },
     ...projects.map(project => ({ value: project.id, label: project.label || project.id }))
@@ -12260,7 +12642,8 @@ function linkProjectForSession(links, sessionId) {
 
 // The focused session's project, in the only order the payloads support: the
 // board's link row, the tree's `sessionIds` claim, then the project folder that
-// contains the app's cwd. The session row itself has no path to match.
+// contains the app's cwd. The session row itself has no path to match. The rule
+// itself lives in `sessionProjectChoice`, which an inline card reads too.
 function focusedProjectId(sessionId) {
   if (!sessionId) return Promise.resolve('')
 
@@ -12272,25 +12655,19 @@ function focusedProjectId(sessionId) {
     // truthy payload is not a read that answered: treating it as one made the
     // titlebar claim the session has no project while the board was down.
     const boardFailed = !board || board.ok === false
-    const linked = boardFailed ? '' : linkProjectForSession(board.links, sessionId)
+    const treeFailed = !tree || tree.ok === false
+    const choice = sessionProjectChoice({
+      sessionId,
+      links: boardFailed ? [] : board.links,
+      tree: treeFailed ? null : tree,
+      cwd: focusedCwd()
+    })
 
-    if (linked) return linked
-
-    // The Home bucket claims every unowned session; it is not a project.
-    const projects = (tree && Array.isArray(tree.projects) ? tree.projects : []).filter(
-      project => project && project.isNoProject !== true
-    )
-    const claimed = projects.find(project => (project.sessionIds || []).includes(sessionId))
-
-    if (claimed && claimed.id) return String(claimed.id)
-
-    const byPath = tree ? projectForPath(projectFoldersOf(projects), focusedCwd()) : ''
-
-    if (byPath) return byPath
+    if (choice.projectId) return choice.projectId
     // "No project" is an answer only when both reads answered: a failed read
     // reaching the caller as '' is what made the click say the session has no
     // project when the board was simply unreachable.
-    if (boardFailed || !tree) {
+    if (boardFailed || treeFailed) {
       const failure = new Error('a board read did not answer')
 
       failure.code = 'read_failed'

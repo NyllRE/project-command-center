@@ -504,6 +504,22 @@ test('D18: a session list at the read limit says newest, not the whole history',
   assert.match(source, /limit: SESSION_LIST_LIMIT/, 'the read uses it')
 })
 
+test('D18b: archived rows never make the LIVE list look capped', () => {
+  // 205 cards on screen can be 200 live plus 5 archived. The cap is a claim
+  // about the gateway's listing, so only the live count may trigger "newest".
+  assert.equal(
+    M.sessionCountLabel(M.LIST_LIMIT + 5, M.LIST_LIMIT + 5, M.LIST_LIMIT - 1),
+    `${M.LIST_LIMIT + 5} sessions`,
+    'archived rows are not evidence the gateway capped its list'
+  )
+  assert.equal(
+    M.sessionCountLabel(M.LIST_LIMIT, M.LIST_LIMIT, M.LIST_LIMIT),
+    `newest ${M.LIST_LIMIT} sessions`,
+    'the live list at the cap still says newest'
+  )
+  assert.equal(M.sessionCountLabel(4, 2, 400), '2 of 4 sessions', 'a filter still says how much it shows')
+})
+
 // D19 - these are ABSENCES: deleted helpers and a duplicated style key that has no
 // behaviour to observe, because the defect is code that should not exist.
 test('D19: the dead helpers and the duplicate style keys are gone', () => {

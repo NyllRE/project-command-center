@@ -109,6 +109,12 @@ def main() -> int:
                     raise RuntimeError("state.db is locked for this test")
                 return len(rows) if total is None else total
 
+            def get_session_list_row(self, session_id: str) -> Optional[dict[str, Any]]:
+                asked.setdefault("label_ids", []).append(session_id)
+                if raises:
+                    raise RuntimeError("state.db is locked for this test")
+                return next((row for row in rows if row.get("id") == session_id), None)
+
             def close(self) -> None:
                 pass
 
@@ -131,11 +137,18 @@ def main() -> int:
         check("a row carries what the card needs",
               all(key in first for key in ("id", "title", "cwd", "git_branch", "started_at", "last_active")),
               ", ".join(sorted(first)))
+        check("a row is marked archived, so its card cannot pass for a live one",
+              first.get("archived") is True, str(first.get("archived")))
         check("it asked the store for ARCHIVED rows only", asked.get("archived_only") is True, str(asked.get("archived_only")))
         check("it asked for the order the board wants", asked.get("order_by_last_active") is True)
         check("it asked for compact rows", asked.get("compact_rows") is True)
         check("the limit reached the store", asked.get("limit") == 3, str(asked.get("limit")))
         check("the count used the same filter", (asked.get("count_kwargs") or {}).get("archived_only") is True,
+              str(asked.get("count_kwargs")))
+        # The listing omits lineage children; the count must too, or the footer
+        # reports 1,944 where the page can only return 677.
+        check("the count excludes lineage children like the listing",
+              (asked.get("count_kwargs") or {}).get("exclude_children") is True,
               str(asked.get("count_kwargs")))
 
         section("route / a row without an id is dropped, never rendered blank")
@@ -188,6 +201,75 @@ def main() -> int:
         section("route / it is registered where the Desktop looks for it")
         paths = sorted({getattr(route, "path", "") for route in api.router.routes})
         check("/sessions/archived is mounted", "/sessions/archived" in paths, ", ".join(paths))
+
+        # --- /sessions/labels -------------------------------------------------
+        # The Link to session menu names a board row that has no title. It asks
+        # this route for the stored title and hides any id the route does not know.
+
+        section("route /sessions/labels / titles for the ids a menu names")
+
+        def labels(ids: Optional[str] = None) -> tuple[int, dict[str, Any]]:
+            params = {} if ids is None else {"ids": ids}
+            response = client.get("/sessions/labels", params=params)
+            try:
+                return response.status_code, response.json()
+            except ValueError:
+                return response.status_code, {"code": "not_json", "error": response.text[:200]}
+
+        api._CACHE.clear()
+        asked = serve([
+            row(1, title="Name a title-less board row"),
+            row(2, title=None),
+        ])
+        status, payload = labels(f"{row(1)['id']},{row(2)['id']},local-3f9c2a,not-a-real-id,../bad path")
+        print(f"  status: {status} labels: {payload.get('labels')}")
+        check("200 and ok: true", status == 200 and payload.get("ok") is True, str(payload)[:160])
+        check("a stored title comes back",
+              (payload.get("labels") or {}).get(row(1)["id"]) == "Name a title-less board row",
+              str(payload.get("labels")))
+        check("a stored session with no title is present as an empty string",
+              (payload.get("labels") or {}).get(row(2)["id"]) == "",
+              str(payload.get("labels")))
+        check("an id that is not a stored session is absent, not guessed",
+              "local-3f9c2a" not in (payload.get("labels") or {})
+              and "not-a-real-id" not in (payload.get("labels") or {}),
+              str(payload.get("labels")))
+        check("the well formed ids were looked up, the path was not",
+              asked.get("label_ids") == [row(1)["id"], row(2)["id"], "local-3f9c2a", "not-a-real-id"],
+              str(asked.get("label_ids")))
+
+        section("route /sessions/labels / the cap and the empty list")
+        api._CACHE.clear()
+        many = [row(i) for i in range(1, api.MAX_LABEL_SESSIONS + 2)]
+        asked = serve(many)
+        status, payload = labels(",".join(item["id"] for item in many))
+        check("it answers", status == 200 and payload.get("ok") is True, str(status))
+        check("it looks up at most 60 ids", len(asked.get("label_ids") or []) == api.MAX_LABEL_SESSIONS,
+              str(len(asked.get("label_ids") or [])))
+        check("the declared cap is 60", api.MAX_LABEL_SESSIONS == 60, str(api.MAX_LABEL_SESSIONS))
+        status, payload = labels("")
+        check("no ids is an empty success, not a failure",
+              status == 200 and payload.get("labels") == {} and payload.get("ok") is True, str(payload))
+
+        section("route /sessions/labels / an unreadable store is a sentence")
+        api._CACHE.clear()
+        serve([], raises=True)
+        status, payload = labels(row(1)["id"])
+        check("200 with ok: false", status == 200 and payload.get("ok") is False, str(status))
+        check("it names its code", payload.get("code") == "sessions_unavailable", str(payload.get("code")))
+        check("it never answers an empty success", "labels" not in payload, str(payload))
+
+        section("route /sessions/labels / it is registered")
+        paths = sorted({getattr(route, "path", "") for route in api.router.routes})
+        check("/sessions/labels is mounted", "/sessions/labels" in paths, ", ".join(paths))
+
+        section("docs / the read routes match the code this suite proves")
+        docs = (PLUGIN / "docs" / "backend.md").read_text(encoding="utf-8")
+        check("docs list /sessions/labels", "GET /sessions/labels" in docs)
+        check("docs say paused and done goals are visible",
+              "Active, done and paused goals are all included" in docs)
+        check("docs note the archived count excludes lineage children",
+              "exclude_children=True" in docs, "session_count note")
     finally:
         setattr(api, "_goal_db", real_db)
         api._CACHE.clear()

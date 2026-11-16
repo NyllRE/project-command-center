@@ -128,6 +128,10 @@ GITHUB_TTL = 60.0
 # (one turn), and the board poll is 15 s.
 GOALS_TTL = 30.0
 MAX_GOAL_SESSIONS = 60
+# The Link to session menu names at most this many rows in one read; the ids are a
+# title lookup, so the same 30 s cache as a goal is right.
+LABELS_TTL = 30.0
+MAX_LABEL_SESSIONS = 60
 MAX_CACHED_ENTRIES = 256
 MAX_CONCURRENT_GITHUB_CALLS = 2
 # GitHub resolves one aliased pullRequest(number:) in roughly 0.6 s on a busy
@@ -4353,7 +4357,7 @@ _GOAL_DEFAULT_MAX_TURNS = 20
 _SESSION_ID_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
-def _goal_ids(raw: Optional[str]) -> list[str]:
+def _session_id_list(raw: Optional[str], cap: int) -> list[str]:
     """The well formed session ids from a comma list, de-duplicated and capped in order."""
     ids: list[str] = []
     seen: set[str] = set()
@@ -4365,7 +4369,7 @@ def _goal_ids(raw: Optional[str]) -> list[str]:
             continue
         seen.add(value)
         ids.append(value)
-        if len(ids) >= MAX_GOAL_SESSIONS:
+        if len(ids) >= cap:
             break
     return ids
 
@@ -4472,7 +4476,7 @@ def goals(session_ids: str = Query("", description="Comma separated session ids,
     the threadpool rather than on the gateway event loop. Answers are cached 30 s under the sorted id
     list.
     """
-    ids = _goal_ids(session_ids)
+    ids = _session_id_list(session_ids, MAX_GOAL_SESSIONS)
     if not ids:
         return {"ok": True, "goals": {}}
     key: tuple[Any, ...] = ("goals", tuple(sorted(ids)))
@@ -4513,6 +4517,75 @@ def goals(session_ids: str = Query("", description="Comma separated session ids,
     return payload
 
 
+# --- Session labels ----------------------------------------------------------
+#
+# The board's link rows are written by an agent and carry no title, so a menu that
+# names a linked session had only its stored id to print. These are the stored
+# titles for ids the CALLER chooses, read through the same published `hermes_state`
+# surface as `/goals`; an id that is not a stored session is simply absent, which
+# is what lets the menu hide a `local-...` key instead of offering it.
+
+@router.get("/sessions/labels")
+def sessions_labels(ids: str = Query("", description="Comma separated session ids, capped at 60")
+                    ) -> dict[str, Any]:
+    """The stored title of each named session, in one read.
+
+    ``{"ok": true, "labels": {session_id: title}}``. A title is ``""`` when the
+    stored session has none, and an id that is not a stored session is ABSENT from
+    the map (the caller uses that to hide a row it cannot open). Ids that are not
+    plain session-id shaped are dropped, not looked up, and the list is capped at
+    60.
+
+    ``ok: false, code: "sessions_unavailable"`` is an unreadable state database, or
+    every id failing: never a 500 and never an empty success, because "no labels"
+    would read as "none of these sessions exist".
+
+    ``def``, not ``async def``: each title is a blocking SQLite read, so FastAPI must
+    run this in the threadpool. One handle per request, closed in ``finally``,
+    cached 30 s under the sorted id list.
+    """
+    wanted = _session_id_list(ids, MAX_LABEL_SESSIONS)
+    if not wanted:
+        return {"ok": True, "labels": {}}
+    key: tuple[Any, ...] = ("sessions", "labels", tuple(sorted(wanted)))
+    cached = _cache_hit(key)
+    if cached is not None:
+        return cached
+    try:
+        db = _goal_db()
+    except Exception as exc:
+        log.warning("labels: the Hermes state database is unavailable: %s", exc)
+        return {"ok": False, "code": "sessions_unavailable",
+                "error": "Session titles are unavailable because this Hermes build has no readable "
+                         "state database."}
+    found: dict[str, str] = {}
+    failures = 0
+    try:
+        for session_id in wanted:
+            try:
+                # `get_session_list_row` is the picker-column read: it answers the
+                # row's existence and title without the prompt/tool JOIN.
+                row = db.get_session_list_row(session_id)
+            except Exception as exc:  # one unreadable session must not blank the menu
+                failures += 1
+                log.debug("labels: %s could not be read: %s", session_id, exc)
+                continue
+            if isinstance(row, dict):
+                found[session_id] = str(row.get("title") or "")
+    finally:
+        try:
+            db.close()
+        except Exception:  # a read-only handle that cannot close is already spent
+            log.debug("labels: the read-only state.db handle did not close cleanly", exc_info=True)
+    if failures == len(wanted):
+        log.warning("labels: every title read failed (%d sessions)", failures)
+        return {"ok": False, "code": "sessions_unavailable",
+                "error": "Session titles are unavailable because no stored session could be read."}
+    payload = {"ok": True, "labels": found}
+    _cache_put(key, payload, ttl=LABELS_TTL)
+    return payload
+
+
 # --- Archived sessions -------------------------------------------------------
 #
 # `session.list` reads `list_sessions_rich` without `archived_only`, so an archived session is
@@ -4530,9 +4603,10 @@ ARCHIVED_TTL = 30
 def sessions_archived(limit: int = Query(ARCHIVED_MAX, ge=1, le=ARCHIVED_MAX)) -> dict[str, Any]:
     """Archived sessions, newest first, plus the real total.
 
-    ``{"ok": true, "total": 1929, "sessions": [{id, title, source, cwd, git_branch, started_at,
-    last_active, message_count}]}``. ``total`` is the count of every archived session, not
-    ``len(sessions)``, so the indicator can say "the newest 300 of 1,929" instead of quietly
+    ``{"ok": true, "total": 677, "sessions": [{id, title, source, cwd, git_branch, started_at,
+    last_active, message_count}]}``. ``total`` is the count of every archived session the listing
+    can return (lineage children excluded, matching ``list_sessions_rich``'s default), not
+    ``len(sessions)``, so the indicator can say "the newest 300 of 677" instead of quietly
     reporting the cap as the truth.
 
     ``ok: false`` with ``sessions_unavailable`` is an unreadable state database, never a 500 and
@@ -4556,7 +4630,10 @@ def sessions_archived(limit: int = Query(ARCHIVED_MAX, ge=1, le=ARCHIVED_MAX)) -
     try:
         rows = db.list_sessions_rich(archived_only=True, compact_rows=True, limit=limit,
                                      order_by_last_active=True)
-        total = int(db.session_count(archived_only=True))
+        # `list_sessions_rich` omits lineage children by default (`include_children=False`),
+        # so the total MUST ask for the same filter: a bare count returned 1,944 where the
+        # listing returned 677, and the footer reported a page it never had.
+        total = int(db.session_count(archived_only=True, exclude_children=True))
     except Exception as exc:
         log.warning("sessions: archived listing failed: %s", exc)
         return {"ok": False, "code": "sessions_unavailable",
@@ -4579,6 +4656,9 @@ def sessions_archived(limit: int = Query(ARCHIVED_MAX, ge=1, le=ARCHIVED_MAX)) -
             "started_at": row.get("started_at"),
             "last_active": row.get("last_active"),
             "message_count": _int(row.get("message_count")),
+            # Every row this route returns is archived: carrying the flag is what
+            # lets the card say "Archived" instead of looking like a live session.
+            "archived": True,
         })
     payload = {"ok": True, "total": total, "sessions": sessions}
     _cache_put(key, payload, ttl=ARCHIVED_TTL)

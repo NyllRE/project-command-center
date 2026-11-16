@@ -234,7 +234,7 @@ function titlebar() {
   })
 
   vm.runInContext(
-    `${fn('primaryPath')}\n${fn('projectForPath')}\n${fn('projectFoldersOf')}\n${fn('linkProjectForSession')}\n${fn('focusedSessionId')}\n${fn('focusedCwd')}\n${fn('focusedProjectId')}\n${fn('openFocusedSessionProject')}
+    `${fn('primaryPath')}\n${fn('projectForPath')}\n${fn('projectFoldersOf')}\n${fn('linkProjectForSession')}\n${fn('sessionProjectChoice')}\n${fn('focusedSessionId')}\n${fn('focusedCwd')}\n${fn('focusedProjectId')}\n${fn('openFocusedSessionProject')}
 ;globalThis.__open = openFocusedSessionProject`,
     context,
     { filename: PLUGIN }
