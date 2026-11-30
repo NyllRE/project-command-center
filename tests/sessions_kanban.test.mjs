@@ -888,15 +888,16 @@ test('every stored choice, the fold map included, is restored when the plugin re
     $showArchived: mkAtom(),
     $sort: mkAtom(),
     $statuses: mkAtom(),
-    $view: mkAtom()
+    $view: mkAtom(),
+    $githubOnly: mkAtom()
   }
   const restoreStoredState = new Function(
     ...Object.keys(atoms),
     'readLanes', 'readStatuses', 'readSort', 'readView', 'readGhPreset', 'readOpenProject', 'readCollapsed',
-    'readShowArchived',
+    'readShowArchived', 'readGithubOnly',
     `${grab('restoreStoredState')}\nreturn restoreStoredState`
   )
-  const stored = { lanes: [{ id: 'active' }], collapsed: { active: true, backlog: false }, preset: 'prs', project: 'p1', sort: 'activity', statuses: { p1: 'active' }, view: 'status', archived: true }
+  const stored = { githubOnly: true, lanes: [{ id: 'active' }], collapsed: { active: true, backlog: false }, preset: 'prs', project: 'p1', sort: 'activity', statuses: { p1: 'active' }, view: 'status', archived: true }
 
   restoreStoredState(
     ...Object.values(atoms),
@@ -907,7 +908,8 @@ test('every stored choice, the fold map included, is restored when the plugin re
     () => stored.preset,
     () => stored.project,
     () => stored.collapsed,
-    () => stored.archived
+    () => stored.archived,
+    () => stored.githubOnly
   )()
 
   assert.deepEqual(atoms.$collapsed.get(), stored.collapsed, 'a folded lane is still folded after a reload')
@@ -915,6 +917,9 @@ test('every stored choice, the fold map included, is restored when the plugin re
   // The archived switch is a stored choice like the rest: a filter that silently
   // forgets itself on every reload is not a filter.
   assert.equal(atoms.$showArchived.get(), stored.archived, 'the archived filter is restored too')
+  // The GitHub-only switch joined the same restore path in #12: one function seeds
+  // every stored choice, so a new one added here cannot be forgotten.
+  assert.equal(atoms.$githubOnly.get(), stored.githubOnly, 'the GitHub-only filter is restored too')
 
   // And register is what calls it: without this line the restores never run.
   const register = source.slice(source.indexOf('  register(ctx) {'), source.indexOf('    ctx.registerMany(['))
